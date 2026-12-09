@@ -1,0 +1,249 @@
+name: Build and release
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            machine: x86_64
+            target: x86_64-unknown-linux-gnu
+            node_arch: x64
+            node_sha256: d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            machine: aarch64
+            target: aarch64-unknown-linux-gnu
+            node_arch: arm64
+            node_sha256: 2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152
+    env:
+      TARGET_OS: linux
+      ARCH: ${{ matrix.arch }}
+      RUST_TARGET: ${{ matrix.target }}
+      EXPECTED_MACHINE: ${{ matrix.machine }}
+      NODE_ARCH: ${{ matrix.node_arch }}
+      NODE_SHA256: ${{ matrix.node_sha256 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Build and test in Debian Bookworm
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          docker run --rm --platform "linux/$ARCH" \
+            -v "$GITHUB_WORKSPACE:/work" -w /work \
+            -e TARGET_OS -e ARCH -e RUST_TARGET -e EXPECTED_MACHINE \
+            -e NODE_ARCH -e NODE_SHA256 -e GITHUB_REF \
+            rust:1.98.1-bookworm bash -euxo pipefail -c '
+              test "$(uname -m)" = "$EXPECTED_MACHINE"
+              apt-get update
+              apt-get install -y --no-install-recommends curl xz-utils zip unzip
+              node_archive="node-v22.24.0-linux-$NODE_ARCH.tar.xz"
+              curl -fsSL --retry 3 "https://nodejs.org/dist/v22.24.0/$node_archive" -o "/tmp/$node_archive"
+              printf "%s  %s\n" "$NODE_SHA256" "/tmp/$node_archive" | sha256sum -c -
+              tar -xJf "/tmp/$node_archive" -C /usr/local --strip-components=1
+              node --test test
+              cargo test --locked --target "$RUST_TARGET"
+              cargo build --locked --release --target "$RUST_TARGET"
+              node scripts/package.mjs build
+            '
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            node_arch: x64
+          - arch: arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            node_arch: arm64
+    env:
+      TARGET_OS: darwin
+      ARCH: ${{ matrix.arch }}
+      RUST_TARGET: ${{ matrix.target }}
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.24.0
+          architecture: ${{ matrix.node_arch }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.1
+          targets: ${{ matrix.target }}
+      - name: Test and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test test
+          cargo test --locked --target "$RUST_TARGET"
+          cargo build --locked --release --target "$RUST_TARGET"
+          node scripts/package.mjs build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: darwin-${{ matrix.arch }}
+          path: dist/*.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  windows:
+    name: Windows ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            node_arch: x64
+            msvc_arch: amd64
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            node_arch: arm64
+            msvc_arch: amd64_arm64
+    env:
+      TARGET_OS: windows
+      ARCH: ${{ matrix.arch }}
+      RUST_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.24.0
+          architecture: ${{ matrix.node_arch }}
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.1
+          targets: ${{ matrix.target }}
+      - name: Test and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node --test test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --target $env:RUST_TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target $env:RUST_TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/package.mjs build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-${{ matrix.arch }}
+          path: dist/*.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  freebsd:
+    name: FreeBSD amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TARGET_OS: freebsd
+      ARCH: amd64
+      RUST_TARGET: x86_64-unknown-freebsd
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Build and test in FreeBSD 14
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1
+        with:
+          release: '14.4'
+          envs: 'TARGET_OS ARCH RUST_TARGET GITHUB_REF'
+          prepare: |
+            pkg install -y bash curl node22 zip unzip ca_root_nss
+            curl -fsSL --retry 3 https://sh.rustup.rs -o /tmp/rustup-init.sh
+            sh /tmp/rustup-init.sh -y --default-toolchain 1.98.1 --profile minimal
+          run: |
+            set -eu
+            export PATH="$HOME/.cargo/bin:$PATH"
+            test "$(uname -m)" = amd64
+            node --test test
+            cargo test --locked --target "$RUST_TARGET"
+            cargo build --locked --release --target "$RUST_TARGET"
+            node scripts/package.mjs build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: freebsd-amd64
+          path: dist/*.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows, freebsd]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      EXPECTED_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.24.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Verify assets and create draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node scripts/package.mjs version)"
+          test "$TAG" = "v$version"
+          refs="$(git ls-remote --exit-code --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")"
+          direct="$(awk -v ref="refs/tags/$TAG" '$2 == ref { print $1 }' <<<"$refs")"
+          peeled="$(awk -v ref="refs/tags/$TAG^{}" '$2 == ref { print $1 }' <<<"$refs")"
+          test -n "$direct"
+          test "${peeled:-$direct}" = "$EXPECTED_SHA"
+          cd release
+          assets=(
+            "dot_${version}_linux_amd64.zip" "dot_${version}_linux_arm64.zip"
+            "dot_${version}_windows_amd64.zip" "dot_${version}_windows_arm64.zip"
+            "dot_${version}_darwin_amd64.zip" "dot_${version}_darwin_arm64.zip"
+            "dot_${version}_freebsd_amd64.zip"
+          )
+          for asset in "${assets[@]}"; do test -f "$asset"; done
+          shopt -s nullglob
+          archives=(*.zip)
+          test "${#archives[@]}" -eq "${#assets[@]}"
+          sha256sum "${assets[@]}" > checksums.txt
+          sha256sum -c checksums.txt
+          gh release create "$TAG" "${assets[@]}" checksums.txt --draft --verify-tag --target "$EXPECTED_SHA" --generate-notes

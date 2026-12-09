@@ -1,0 +1,7 @@
+# MSVC links the C runtime dynamically by default. A static CRT keeps the shipped library free of a
+# VCRUNTIME140.dll dependency on hosts that do not install the Visual C++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

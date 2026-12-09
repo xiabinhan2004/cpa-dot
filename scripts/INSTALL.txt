@@ -1,0 +1,21 @@
+CPA Dot release contents
+
+Install Node.js 22 or newer separately; this archive does not contain Node.js.
+
+1. Copy the dynamic library from the archive root into the directory CLIProxyAPI
+   scans, for example plugins/windows/amd64/dot-v0.1.0.dll. CPA derives the
+   plugin ID from the file name, so dot-v<version>.<ext> registers as plugin
+   "dot"; renaming it to cpa_dot.dll would register a different plugin ID.
+2. Extract worker/ and vendored/ somewhere stable and keep their relative
+   layout, because worker/index.mjs imports ../vendored/bridge/lib/*.
+3. Configure plugins.configs.dot with an absolute worker_path to
+   worker/index.mjs and an absolute auth_path to the existing Codex/ChatGPT
+   authentication JSON file. node_path is optional and defaults to node on
+   PATH; request_timeout_secs is optional (1-86400, default 300).
+4. Restart CPA and request a model such as dot/gpt-6.2-sol.
+
+The CPA plugin store installs only the root dynamic library, so step 2 is
+manual. Windows may load a shadow copy of the library, so never derive paths
+from the loaded library location. Never place credentials in this archive.
+
+vendored/bridge/LICENSE and NOTICE.md describe the included upstream code.

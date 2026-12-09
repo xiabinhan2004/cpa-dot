@@ -1,0 +1,21 @@
+[package]
+name = "cpa-dot"
+version = "0.1.0"
+edition = "2021"
+description = "CLIProxyAPI plugin that serves ChatGPT Dot models from an existing Codex authentication file"
+license = "MIT"
+repository = "https://github.com/xiabinhan2004/cpa-dot"
+rust-version = "1.98"
+
+[lib]
+name = "cpa_dot"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+yaml_serde = "0.10"
+
+[profile.release]
+panic = "unwind"

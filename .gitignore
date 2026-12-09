@@ -1,0 +1,7 @@
+/target/
+/dist/
+/package/
+/node_modules/
+.env
+.env.*
+*.log
