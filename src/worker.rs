@@ -141,7 +141,6 @@ impl Worker {
         if !tasks.acquire(false, self.is_stopped()) {
             return Err("worker is shutting down");
         }
-        tasks.count += 1;
         Ok(Lease {
             worker: self.clone(),
             callback: false,
@@ -557,5 +556,122 @@ mod tests {
                 json!({"stream_id":"stream","host_callback_id":"ctx"})
             )
         );
+    }
+
+    struct TestWorker(Arc<Worker>);
+
+    impl TestWorker {
+        fn start() -> Self {
+            let script = concat!(
+                "--eval=",
+                "const readline = require('node:readline');",
+                "const send = value => process.stdout.write(JSON.stringify(value) + '\\n');",
+                "send({type:'ready',version:1});",
+                "readline.createInterface({input:process.stdin}).on('line', line => {",
+                "const m = JSON.parse(line);",
+                "if (m.type === 'execute') {",
+                "send({type:'headers',id:m.id,status:200});",
+                "send({type:'chunk',id:m.id,data:'b2s='});",
+                "} else if (m.type === 'ack') send({type:'end',id:m.id});",
+                "});",
+                "setTimeout(() => process.exit(1), 25000);",
+            );
+            Self(Worker::start("node", script).expect("start fixture worker"))
+        }
+    }
+
+    impl Drop for TestWorker {
+        fn drop(&mut self) {
+            let mut child = self.0.child.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn run_bounded(test: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test));
+            let _ = tx.send(result);
+        });
+        match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(Ok(())) => (),
+            Ok(Err(error)) => std::panic::resume_unwind(error),
+            Err(error) => panic!("worker test did not finish: {error}"),
+        }
+    }
+
+    #[test]
+    fn shutdown_waits_for_a_live_worker_lease() {
+        run_bounded(|| {
+            let fixture = TestWorker::start();
+            let lease = fixture.0.lease().expect("acquire worker lease");
+            let worker = fixture.0.clone();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let shutdown = thread::spawn(move || {
+                worker.shutdown();
+                let _ = tx.send(());
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !fixture.0.is_stopped() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "shutdown did not start"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(fixture.0.lease().is_err());
+            assert_eq!(
+                rx.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "shutdown returned while a lease was live"
+            );
+            drop(lease);
+            rx.recv_timeout(Duration::from_secs(3))
+                .expect("shutdown did not finish after the lease was released");
+            shutdown.join().expect("shutdown thread panicked");
+        });
+    }
+
+    #[test]
+    fn completed_worker_requests_release_leases_before_shutdown() {
+        run_bounded(|| {
+            let fixture = TestWorker::start();
+            let mut previous_id = None;
+            for _ in 0..2 {
+                let pending = fixture
+                    .0
+                    .begin(
+                        json!({"type":"execute"}),
+                        "fixture".into(),
+                        None,
+                        Duration::from_secs(3),
+                    )
+                    .expect("begin request");
+                let headers = pending.recv().ok().expect("receive headers");
+                assert_eq!(headers["type"], "headers");
+                assert_eq!(headers["status"], 200);
+                let chunk = pending.recv().ok().expect("receive chunk");
+                assert_eq!(chunk["type"], "chunk");
+                assert_eq!(chunk["data"], "b2s=");
+                assert_eq!(chunk["id"], headers["id"]);
+                pending.ack().expect("acknowledge chunk");
+                let end = pending.recv().ok().expect("receive end");
+                assert_eq!(end["type"], "end");
+                assert_eq!(end["id"], headers["id"]);
+                assert_ne!(previous_id.as_ref(), Some(&headers["id"]));
+                previous_id = Some(headers["id"].clone());
+                drop(pending);
+            }
+            let worker = fixture.0.clone();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let shutdown = thread::spawn(move || {
+                worker.shutdown();
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(Duration::from_secs(3))
+                .expect("shutdown did not finish after completed requests");
+            shutdown.join().expect("shutdown thread panicked");
+        });
     }
 }

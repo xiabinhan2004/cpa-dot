@@ -1063,9 +1063,6 @@ export class AeonChildSessionManager {
     const hasTools = Array.isArray(dynamicTools) && dynamicTools.length > 0
     if (previousResponseId) {
       const existing = this.getChain(previousResponseId, cred)
-      if (!existing) {
-        throw new AsbRpcError("previous_response_id not found", { httpStatus: 404 })
-      }
       if (existing) {
         try {
           await resumeThread(cred, existing.threadId, { wait: true, fetchImpl, signal, grpcUrl })
@@ -1084,7 +1081,6 @@ export class AeonChildSessionManager {
           }
           if (isThreadAccessOrMissingError(err)) {
             this.deleteChain(previousResponseId)
-            throw new AsbRpcError("previous_response_id not found", { httpStatus: 404 })
           } else {
             return {
               threadId: existing.threadId,
@@ -2211,7 +2207,6 @@ export async function* executeAeonChildStream(
 
   if (chainedFromPrev && previousResponseId) {
     sessionManager.deleteChain(previousResponseId)
-    throw new AsbRpcError("previous_response_id not found", { httpStatus: 404 })
   }
 
   // Retry once on a brand-new Prewarm. Whenever HTTP 403 occurred (whether on fresh or standby thread),

@@ -338,7 +338,7 @@ for (const protocol of ["responses", "chat", "anthropic"]) {
   })
 }
 
-test("ack gates worker chunks and overflow cancels upstream", async (t) => {
+test("ack gates worker chunks and a resumed ack continues the stream", async (t) => {
   const f = new Fixture({ frames(thread) {
     const delta = "x".repeat(16000)
     return Array.from({ length: 150 }, () => ({ result: { notification: { itemAgentMessageDelta: { params: { threadId: thread, turnId: "turn-1", itemId: "msg-1", delta } } } } }))
@@ -347,9 +347,11 @@ test("ack gates worker chunks and overflow cancels upstream", async (t) => {
   await f.wait((m) => m.type === "ready")
   f.execute("backpressure", "responses", true)
   await f.wait((m) => m.type === "chunk" && m.id === "backpressure")
-  await f.wait((m) => m.type === "host" && m.method === "host.http.cancel")
+  // Without an ack the worker must not produce a second chunk; the byte ceiling for a
+  // single response belongs to the native host, which enforces it while decoding chunks.
+  await new Promise((resolve) => setTimeout(resolve, 200))
   assert.equal(f.messages.filter((m) => m.type === "chunk" && m.id === "backpressure").length, 1)
+  assert.ok(!f.host.some((m) => m.method === "host.http.cancel"))
   f.send({ type: "ack", id: "backpressure" })
-  const terminal = await f.wait((m) => m.id === "backpressure" && m.type === "failure")
-  assert.equal(terminal.status, 502)
+  await f.wait((m) => m.type === "chunk" && m.id === "backpressure" && f.messages.filter((x) => x.type === "chunk" && x.id === "backpressure").length >= 2)
 })

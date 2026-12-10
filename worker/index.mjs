@@ -1,18 +1,82 @@
+import { createHash, randomUUID } from "node:crypto"
 import { createInterface } from "node:readline"
-import { AeonChildSessionManager } from "../vendored/bridge/lib/aeon-client.mjs"
-import { parseChatRequest, parseResponsesRequest, parseAnthropicRequest, executeProtocolRequest } from "../vendored/bridge/lib/translator.mjs"
 import { makeHostFetch } from "./host-fetch.mjs"
+import { adaptRequest, AdaptError, resolveToolIdentity } from "./adapt.mjs"
+import { createDotClient, DotError } from "./dot-client.mjs"
+import { encodeResponse, createStreamEncoder } from "./response.mjs"
+import { SessionError, SessionStore } from "./session.mjs"
+import {
+  parseChatRequest,
+  parseResponsesRequest,
+  parseAnthropicRequest,
+  executeImageGenerationRequest,
+} from "../vendored/bridge/lib/translator.mjs"
+import { isImageGenerationModel, stripProviderPrefix } from "../vendored/bridge/lib/constants.mjs"
 
-const sessions = new AeonChildSessionManager({ maxStandby: 0 })
+const PARSERS = { chat: parseChatRequest, responses: parseResponsesRequest, anthropic: parseAnthropicRequest }
+
+/**
+ * Parse through the vendored bridge so every documented request field is honoured,
+ * then normalize to the local adaptation input.
+ * @param {"chat"|"responses"|"anthropic"} protocol Source API format.
+ * @param {object} body Request body whose model already lost its dot/ prefix.
+ * @returns {object} Normalized request plus image routing metadata.
+ */
+function parseBridgeRequest(protocol, body) {
+  const parsed = PARSERS[protocol](body)
+  if (!parsed || typeof parsed !== "object") throw new TypeError("request: bridge parser returned no result")
+  if (parsed.outputSchemaError) {
+    const error = new AdaptError(parsed.outputSchemaError.param ?? "request", parsed.outputSchemaError.message,
+      parsed.outputSchemaError.code ?? "invalid_request")
+    throw error
+  }
+  const model = stripProviderPrefix(parsed.model)
+  if (isImageGenerationModel(model)) {
+    return { protocol, model, imageModel: true, parsed }
+  }
+  return {
+    protocol,
+    model,
+    stream: parsed.stream === true,
+    previousResponseId: parsed.previousResponseId ? parsed.previousResponseId : null,
+    run: {
+      model,
+      inputItems: parsed.inputItems,
+      dynamicTools: parsed.dynamicTools ?? [],
+      ...(parsed.effort ? { effort: parsed.effort } : {}),
+      ...(parsed.serviceTier ? { serviceTier: parsed.serviceTier } : {}),
+      ...(parsed.modelContextWindow ? { modelContextWindow: parsed.modelContextWindow } : {}),
+      ...(parsed.baseInstructions ? { baseInstructions: parsed.baseInstructions } : {}),
+      ...(parsed.developerInstructions ? { developerInstructions: parsed.developerInstructions } : {}),
+      ...(parsed.outputSchema ? { outputSchema: parsed.outputSchema } : {}),
+      ...(parsed.reasoningSummary === false ? { reasoningSummary: false } : {}),
+    },
+    toolResults: (parsed.toolResults ?? []).map((result) => ({
+      tool_call_id: result.callId,
+      content: typeof result.content === "string" ? [{ type: "text", text: result.content }] : result.content ?? [],
+      is_error: result.success === false,
+    })),
+    toolMeta: parsed.toolMetaMap ?? new Map(),
+    imageModel: false,
+  }
+}
+
+const sessions = new SessionStore({ ttlMs: 300_000, maxResponses: 4096, maxCalls: 4096, maxThreads: 4096 })
 const requests = new Map()
 const calls = new Map()
 const lateCalls = new Map()
 const LATE_CALL_LIMIT = 1024
 const LATE_CALL_TTL_MS = 30_000
+const ALLOWED_PROTOCOLS = new Set(["chat", "responses", "anthropic"])
+const LIFECYCLE_NOTIFICATIONS = new Set(["turnStarted"])
 let nextCall = 0
 
 function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`)
+}
+
+function abortError() {
+  return new DOMException("Request aborted", "AbortError")
 }
 
 function forgetLate(call) {
@@ -61,44 +125,20 @@ function finishCalls(context) {
 }
 
 function statusOf(error) {
-  const n = Number(error?.httpStatus ?? error?.status)
-  return Number.isInteger(n) && n >= 400 && n <= 599 ? n : 502
+  const status = Number(error?.httpStatus ?? error?.status)
+  return Number.isInteger(status) && status >= 400 && status <= 599 ? status : 502
 }
 
-// CPA wraps every executor stream chunk for the OpenAI chat endpoint in its own `data:` frame
-// (sdk/api/handlers/openai/openai_handlers.go WriteChunk), so chat SSE must reach it as bare JSON
-// payloads. Responses and Anthropic endpoints forward raw SSE bytes and need the frames intact.
-function chatStreamPayload(event) {
-  const data = event
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith("data:"))
-    .map((line) => line.slice(5).trimStart())
-    .join("\n")
-    .trim()
-  if (!data || data === "[DONE]") return ""
-  JSON.parse(data)
-  return data
-}
-
-function createChatSplitter() {
-  let pending = ""
-  return function split(bytes) {
-    pending += Buffer.from(bytes).toString("utf8")
-    const payloads = []
-    let index = pending.search(/\r?\n\r?\n/)
-    while (index >= 0) {
-      const frame = pending.slice(0, index)
-      pending = pending.slice(index).replace(/^\r?\n\r?\n/, "")
-      const payload = chatStreamPayload(frame)
-      if (payload) payloads.push(Buffer.from(payload, "utf8"))
-      index = pending.search(/\r?\n\r?\n/)
-    }
-    return payloads
+function messageOf(error) {
+  if (error?.name === "AbortError") return "Request cancelled"
+  if (error instanceof AdaptError) return error.message
+  if (error instanceof SessionError) {
+    if (error.code === "RESPONSE_NOT_FOUND") return "previous_response_id not found"
+    if (error.code === "CALL_NOT_FOUND") return "tool continuation not found"
+    return error.message
   }
-}
-
-function abortError() {
-  return new DOMException("Request aborted", "AbortError")
+  if (error instanceof DotError && statusOf(error) < 500) return error.message
+  return "Upstream request failed"
 }
 
 function failure(context, message, status) {
@@ -122,11 +162,18 @@ function waitAck(context) {
   })
 }
 
+async function emitChunk(context, bytes) {
+  if (context.controller.signal.aborted) throw abortError()
+  const ack = waitAck(context)
+  send({ type: "chunk", id: context.id, data: Buffer.from(bytes).toString("base64") })
+  await ack
+}
+
 function checkExecute(message) {
   if (typeof message.id !== "string" || !message.id) return "Invalid request id"
-  if (!["chat", "responses", "anthropic"].includes(message.protocol)) return "Invalid protocol"
+  if (!ALLOWED_PROTOCOLS.has(message.protocol)) return "Invalid protocol"
   if (typeof message.model !== "string" || !message.model.trim() || /^dot\//i.test(message.model)) return "Invalid model"
-  if (!["chat", "responses", "anthropic"].includes(message.output)) return "Invalid output protocol"
+  if (!ALLOWED_PROTOCOLS.has(message.output)) return "Invalid output protocol"
   if (typeof message.stream !== "boolean") return "Invalid stream flag"
   if (!message.body || typeof message.body !== "object" || Array.isArray(message.body)) return "Invalid request body"
   if (typeof message.callbackId !== "string" || !message.callbackId) return "Missing host callback id"
@@ -134,7 +181,176 @@ function checkExecute(message) {
   return ""
 }
 
+function tokenPayload(token) {
+  if (typeof token !== "string") return {}
+  const part = token.split(".")[1]
+  if (!part || !/^[A-Za-z0-9_-]+$/.test(part)) return {}
+  try {
+    const value = JSON.parse(Buffer.from(part, "base64url").toString("utf8"))
+    return value && typeof value === "object" && !Array.isArray(value) ? value : {}
+  } catch {
+    return {}
+  }
+}
+
+function principalFor(credential) {
+  const access = tokenPayload(credential.accessToken)
+  const id = tokenPayload(credential.idToken)
+  const accessAuth = access["https://api.openai.com/auth"]
+  const idAuth = id["https://api.openai.com/auth"]
+  const accountId = [accessAuth?.chatgpt_account_id, idAuth?.chatgpt_account_id, access.account_id, id.account_id, credential.accountId]
+    .find((value) => typeof value === "string" && value.trim())
+  if (accountId) return `account:${accountId.trim()}`
+  return `token:${createHash("sha256").update(credential.accessToken).digest("hex")}`
+}
+
+function responseId() {
+  return `resp_${randomUUID().replaceAll("-", "")}`
+}
+
+function requireThreadEvent(event) {
+  if (!event || event.type !== "thread" || typeof event.threadId !== "string" || !event.threadId ||
+      typeof event.turnId !== "string" || !event.turnId) {
+    throw new DotError("Dot transport did not start a valid turn", { httpStatus: 502 })
+  }
+  return event
+}
+
+function checkThread(event, threadId, turnId) {
+  if (event.threadId !== threadId || event.turnId !== turnId) {
+    throw new DotError("Dot transport changed thread or turn", { httpStatus: 502 })
+  }
+}
+
+function applyEvent(event, state, threadId, turnId, toolMeta) {
+  if (!event || typeof event !== "object" || Array.isArray(event)) {
+    throw new DotError("Invalid Dot transport event", { httpStatus: 502 })
+  }
+  if (event.type === "thread") {
+    checkThread(event, threadId, turnId)
+    return "continue"
+  }
+  if (event.type === "notification" || event.type === "image_started") {
+    if (event.type === "notification" && !LIFECYCLE_NOTIFICATIONS.has(event.name)) {
+      throw new DotError(`Unsupported Dot notification: ${String(event.name)}`, { httpStatus: 502 })
+    }
+    return "continue"
+  }
+  if (event.type === "text_delta") {
+    if (typeof event.delta !== "string") throw new DotError("Invalid Dot text delta", { httpStatus: 502 })
+    state.text += event.delta
+    return "continue"
+  }
+  if (event.type === "reasoning_delta") {
+    if (typeof event.delta !== "string") throw new DotError("Invalid Dot reasoning delta", { httpStatus: 502 })
+    state.reasoning += event.delta
+    return "continue"
+  }
+  if (event.type === "image_completed") {
+    if (typeof event.result !== "string" || !event.result) throw new DotError("Invalid Dot image result", { httpStatus: 502 })
+    state.images.push({ id: String(event.itemId ?? ""), result: event.result, revisedPrompt: String(event.revisedPrompt ?? "") })
+    return "continue"
+  }
+  if (event.type === "tool_call") {
+    if (state.toolCalls.length) throw new DotError("Parallel Dot tool calls are not supported", { httpStatus: 400 })
+    if (typeof event.callId !== "string" || !event.callId || typeof event.requestId !== "string" || !event.requestId) {
+      throw new DotError("Invalid Dot tool call correlation", { httpStatus: 502 })
+    }
+    const identity = resolveToolIdentity(toolMeta, event)
+    state.toolCalls.push({
+      id: event.callId,
+      name: identity.name,
+      arguments: event.arguments,
+      wireName: event.name,
+      namespace: identity.namespace,
+      kind: identity.kind,
+      requestId: event.requestId,
+      threadId,
+      turnId,
+    })
+    return "requires_action"
+  }
+  if (event.type === "completed") {
+    state.usage = event.usage ?? null
+    state.contextWindow = event.contextWindow ?? null
+    return "completed"
+  }
+  throw new DotError(`Unknown Dot transport event: ${String(event.type)}`, { httpStatus: 502 })
+}
+
+async function nextEvent(iterator) {
+  const result = await iterator.next()
+  if (result.done) throw new DotError("Dot stream ended before turn completion", { httpStatus: 502 })
+  return result.value
+}
+
+async function streamExecution(iterator, first, context, protocol, model, id, threadId, turnId, toolMeta, finalize) {
+  const encoder = createStreamEncoder(protocol, { id, model })
+  const state = { text: "", reasoning: "", toolCalls: [], images: [], usage: null, contextWindow: null }
+  const emitFrames = async (frames) => {
+    for (const frame of frames) await emitChunk(context, frame)
+  }
+  await emitFrames(encoder.start())
+  let event = first
+  try {
+    while (true) {
+      const terminal = applyEvent(event, state, threadId, turnId, toolMeta)
+      if (["text_delta", "reasoning_delta", "image_completed"].includes(event.type)) {
+        await emitFrames(encoder.event(event))
+      } else if (event.type === "tool_call") {
+        await emitFrames(encoder.event(event))
+        encoder.event({ type: "requires_action", usage: state.usage })
+        await finalize("requires_action", state)
+        await emitFrames(encoder.end())
+        return state
+      } else if (event.type === "completed") {
+        encoder.event(event)
+        await finalize("completed", state)
+        await emitFrames(encoder.end())
+        return state
+      } else if (terminal !== "continue") {
+        throw new DotError("Invalid Dot terminal event", { httpStatus: 502 })
+      }
+      event = await nextEvent(iterator)
+    }
+  } catch (error) {
+    // The 200 status and headers already left the worker, so a failure frame would
+    // contradict them; the client must learn about the error from the protocol stream.
+    if (error?.name === "AbortError") throw error
+    await emitFrames(encoder.error(error))
+    return state
+  }
+}
+
+async function collectExecution(iterator, first, threadId, turnId, toolMeta) {
+  const state = { text: "", reasoning: "", toolCalls: [], images: [], usage: null, contextWindow: null }
+  let event = first
+  while (true) {
+    const terminal = applyEvent(event, state, threadId, turnId, toolMeta)
+    if (terminal === "requires_action") return { state, status: terminal }
+    if (terminal === "completed") return { state, status: terminal }
+    event = await nextEvent(iterator)
+  }
+}
+
+function responseResult(id, model, state) {
+  return { id, model, text: state.text, reasoning: state.reasoning, toolCalls: state.toolCalls, images: state.images, usage: state.usage }
+}
+
+async function deleteResponses(ids, principal, model) {
+  for (const id of new Set(ids)) {
+    try { sessions.deleteResponse({ responseId: id, principal, model }) } catch { /* Expired mappings are already safe to discard. */ }
+  }
+}
+
 async function execute(message, context) {
+  let lease = null
+  let iterator = null
+  let committed = false
+  let toolsConfirmed = false
+  let oldResponseIds = []
+  let principal = ""
+  let model = ""
   try {
     const invalid = checkExecute(message)
     if (invalid) {
@@ -145,61 +361,108 @@ async function execute(message, context) {
       accessToken: message.credential.accessToken,
       accountId: typeof message.credential.accountId === "string" ? message.credential.accountId : "",
       idToken: typeof message.credential.idToken === "string" ? message.credential.idToken : "",
+      isFedramp: message.credential.isFedramp === true,
     }
     context.callbackId = message.callbackId
-    context.secrets = Object.values(credential).filter((value) => value.length >= 4)
+    context.secrets = Object.values(credential).filter((value) => typeof value === "string" && value.length >= 4)
     const body = { ...message.body, model: message.model, stream: message.stream }
-    const parse = { chat: parseChatRequest, responses: parseResponsesRequest, anthropic: parseAnthropicRequest }[message.protocol]
-    const parsed = parse(body)
     const fetchImpl = makeHostFetch({
       callbackId: message.callbackId,
       signal: context.controller.signal,
       call: (method, request, options) => hostCall(context, method, request, options),
     })
-    const response = await executeProtocolRequest(parsed, credential, {
-      sessionManager: sessions,
-      warmPool: false,
-      fetchImpl,
-      signal: context.controller.signal,
-      preCommitTimeoutMs: 0,
-    })
-    if (context.controller.signal.aborted) throw abortError()
-    const headers = {}
-    for (const [name, value] of response.headers) {
-      if (["authorization", "proxy-authorization", "cookie", "set-cookie"].includes(name.toLowerCase())) continue
-      if (context.secrets.some((secret) => value.includes(secret))) continue
-      if (name.toLowerCase() === "content-type" && message.output === "chat") {
-        // CPA already owns the chat SSE framing; a text/event-stream header here would make it
-        // advertise SSE while emitting re-wrapped `data:` frames around bare JSON payloads.
-        headers[name] = ["application/json"]
-        continue
+    const parsed = parseBridgeRequest(message.protocol, body)
+    model = parsed.model
+    principal = principalFor(credential)
+    if (parsed.imageModel) {
+      const response = await executeImageGenerationRequest(parsed.parsed, credential, {
+        fetchImpl,
+        signal: context.controller.signal,
+      })
+      const bytes = Buffer.from(await response.arrayBuffer())
+      const headers = {}
+      for (const [name, value] of response.headers) {
+        if (["set-cookie", "authorization", "proxy-authorization"].includes(name.toLowerCase())) continue
+        headers[name] = [value]
       }
-      headers[name] = [value]
+      send({ type: "headers", id: context.id, status: response.status, headers })
+      if (bytes.length) await emitChunk(context, bytes)
+      if (context.controller.signal.aborted) throw abortError()
+      context.terminal = true
+      send({ type: "end", id: context.id })
+      return
     }
-    send({ type: "headers", id: context.id, status: response.status, headers })
-    const splitChat = message.stream && message.output === "chat" &&
-      (response.headers.get("content-type") || "").includes("text/event-stream")
-      ? createChatSplitter()
-      : null
-    if (response.body) {
-      const reader = response.body.getReader()
-      context.reader = reader
-      try {
-        while (true) {
-          const { done, value } = await reader.read()
-          if (context.controller.signal.aborted) throw abortError()
-          if (done) break
-          const parts = splitChat ? splitChat(value) : [value]
-          for (const part of parts) {
-            const ack = waitAck(context)
-            send({ type: "chunk", id: context.id, data: Buffer.from(part).toString("base64") })
-            await ack
-          }
+    const adapted = parsed
+    const client = createDotClient({
+      credential,
+      fetchImpl,
+    })
+
+    if (adapted.toolResults.length) {
+      const callIds = adapted.toolResults.map((result) => result.tool_call_id)
+      const resumed = sessions.resumeTools({
+        callIds,
+        ...(adapted.previousResponseId !== null ? { responseId: adapted.previousResponseId } : {}),
+        principal,
+        model,
+      })
+      lease = resumed.lease
+      oldResponseIds = resumed.responseIds ?? (adapted.previousResponseId ? [adapted.previousResponseId] : [])
+      const byId = new Map(resumed.calls.map((call) => [call.callId, call]))
+      const toolResults = adapted.toolResults.map((result) => {
+        const call = byId.get(result.tool_call_id)
+        if (!call) throw new SessionError("TOOL_MISMATCH", 409, "tool result does not match a pending call")
+        return { requestId: call.requestId, content: result.content, success: result.is_error !== true }
+      })
+      iterator = client.resume({ threadId: lease.threadId, turnId: resumed.calls[0].turnId, toolResults }, { signal: context.controller.signal })
+    } else if (adapted.previousResponseId !== null) {
+      const resumed = sessions.resumeResponse({ responseId: adapted.previousResponseId, principal, model })
+      lease = resumed
+      oldResponseIds = [adapted.previousResponseId]
+      const run = { ...adapted.run, threadId: lease.threadId }
+      delete run.dynamicTools
+      delete run.baseInstructions
+      iterator = client.continue(run, { signal: context.controller.signal })
+    } else {
+      iterator = client.run(adapted.run, { signal: context.controller.signal })
+    }
+
+    const first = requireThreadEvent(await nextEvent(iterator))
+    const threadId = first.threadId
+    const turnId = first.turnId
+    if (lease) {
+      if (lease.threadId !== threadId) throw new DotError("Dot transport returned a different thread", { httpStatus: 502 })
+    } else {
+      lease = sessions.start({ threadId, principal, model })
+    }
+    if (adapted.toolResults.length) {
+      for (const result of adapted.toolResults) sessions.finishTool(lease, result.tool_call_id)
+      toolsConfirmed = true
+    }
+
+    const id = responseId()
+    const finalize = async (status, state) => {
+      if (status === "requires_action") {
+        for (const call of state.toolCalls) {
+          sessions.bindTool(lease, { callId: call.id, requestId: call.requestId, turnId: call.turnId })
         }
-      } finally {
-        context.reader = null
-        reader.releaseLock()
+        sessions.bindResponse(lease, { responseId: id, status })
+      } else {
+        sessions.bindResponse(lease, { responseId: id, status: "completed" })
       }
+      committed = true
+    }
+
+    if (message.stream) {
+      const contentType = message.output === "chat" ? "application/json" : "text/event-stream; charset=utf-8"
+      send({ type: "headers", id: context.id, status: 200, headers: { "content-type": [contentType] } })
+      await streamExecution(iterator, first, context, message.output, model, id, threadId, turnId, adapted.toolMeta, finalize)
+    } else {
+      const result = await collectExecution(iterator, first, threadId, turnId, adapted.toolMeta)
+      await finalize(result.status, result.state)
+      const payload = encodeResponse(message.output, responseResult(id, model, result.state))
+      send({ type: "headers", id: context.id, status: 200, headers: { "content-type": ["application/json"] } })
+      await emitChunk(context, Buffer.from(payload, "utf8"))
     }
     if (context.controller.signal.aborted) throw abortError()
     context.terminal = true
@@ -207,10 +470,20 @@ async function execute(message, context) {
   } catch (error) {
     const aborted = context.controller.signal.aborted
     context.controller.abort()
+    if (process.env.DOT_WORKER_DEBUG === "1") {
+      process.stderr.write(`${JSON.stringify({ phase: "execute", name: error?.name, message: error?.message, stack: String(error?.stack ?? "").split("\n").slice(0, 6) })}\n`)
+    }
     if (aborted || error?.name === "AbortError") failure(context, "Request cancelled", 499)
-    else if (error?.message === "previous_response_id not found") failure(context, "previous_response_id not found", 404)
-    else failure(context, "Upstream request failed", statusOf(error))
+    else failure(context, messageOf(error), statusOf(error))
   } finally {
+    if (iterator?.return) {
+      try { await iterator.return() } catch { /* The cancellation path already closed the upstream stream. */ }
+    }
+    if (lease) {
+      try { sessions.release(lease) } catch { /* The request may have been cancelled during teardown. */ }
+      lease = null
+    }
+    if (committed || toolsConfirmed) await deleteResponses(oldResponseIds, principal, model)
     context.closed = true
     finishCalls(context)
     if (requests.get(context.id) === context) requests.delete(context.id)
@@ -247,7 +520,7 @@ function onMessage(message) {
   if (message.type === "execute") {
     if (typeof message.id !== "string" || !message.id) return
     if (requests.has(message.id)) return
-    const context = { id: message.id, callbackId: "", secrets: [], calls: new Set(), controller: new AbortController(), terminal: false, reader: null, ack: null }
+    const context = { id: message.id, callbackId: "", secrets: [], calls: new Set(), controller: new AbortController(), terminal: false, reader: null, ack: null, closed: false }
     requests.set(message.id, context)
     execute(message, context)
     return

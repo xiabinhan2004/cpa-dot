@@ -4,6 +4,19 @@ const ALLOWED_URLS = new Set([
   "https://chatgpt.com/backend-api/codex/images/edits",
 ])
 
+// An isolated verification host can redirect the two ChatGPT hosts to a loopback port by
+// setting DOT_UPSTREAM_OVERRIDE to `host:port`. Production leaves it unset, and the rewritten
+// URL keeps its path so the host still receives the same request.
+const OVERRIDE = (process.env.DOT_UPSTREAM_OVERRIDE ?? "").trim()
+
+function upstreamUrl(url) {
+  if (!OVERRIDE) return url
+  if (!/^(127\.0\.0\.1|localhost):\d{1,5}$/.test(OVERRIDE)) throw new Error("DOT_UPSTREAM_OVERRIDE must be host:port")
+  const parsed = new URL(url)
+  if (!ALLOWED_URLS.has(url)) return url
+  return `http://${OVERRIDE}${parsed.pathname}`
+}
+
 function abortError() {
   return new DOMException("Request aborted", "AbortError")
 }
@@ -17,8 +30,8 @@ function decodeBase64(value) {
 
 export function makeHostFetch({ call, callbackId, signal: requestSignal }) {
   return async function hostFetch(input, init = {}) {
-    const url = String(input)
-    if (!ALLOWED_URLS.has(url)) throw new Error("Upstream URL is not allowed")
+    const url = upstreamUrl(String(input))
+    if (!ALLOWED_URLS.has(String(input))) throw new Error("Upstream URL is not allowed")
     const signal = requestSignal && init.signal ? AbortSignal.any([requestSignal, init.signal]) : requestSignal || init.signal || new AbortController().signal
     if (signal.aborted) throw abortError()
 

@@ -56,7 +56,7 @@ jobs:
               curl -fsSL --retry 3 "https://nodejs.org/dist/v22.24.0/$node_archive" -o "/tmp/$node_archive"
               printf "%s  %s\n" "$NODE_SHA256" "/tmp/$node_archive" | sha256sum -c -
               tar -xJf "/tmp/$node_archive" -C /usr/local --strip-components=1
-              node --test test
+              node --test "test/*.test.mjs"
               cargo test --locked --target "$RUST_TARGET"
               cargo build --locked --release --target "$RUST_TARGET"
               node scripts/package.mjs build
@@ -102,7 +102,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node --test test
+          node --test "test/*.test.mjs"
           cargo test --locked --target "$RUST_TARGET"
           cargo build --locked --release --target "$RUST_TARGET"
           node scripts/package.mjs build
@@ -151,7 +151,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          node --test test
+          node --test "test/*.test.mjs"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --target $env:RUST_TARGET
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -189,7 +189,7 @@ jobs:
             set -eu
             export PATH="$HOME/.cargo/bin:$PATH"
             test "$(uname -m)" = amd64
-            node --test test
+            node --test "test/*.test.mjs"
             cargo test --locked --target "$RUST_TARGET"
             cargo build --locked --release --target "$RUST_TARGET"
             node scripts/package.mjs build

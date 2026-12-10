@@ -51,20 +51,40 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn parse(root: &Value, now: u64) -> Result<Credential, &'static str> {
-    let tokens = root.get("tokens").filter(|v| v.is_object()).unwrap_or(root);
-    let mut access_token = string(tokens, "access_token");
-    if access_token.is_empty() {
-        access_token = string(tokens, "access");
+fn credential_field(tokens: &Value, root: &Value, names: &[&str]) -> String {
+    for source in [tokens, root] {
+        for &name in names {
+            let value = string(source, name);
+            if !value.is_empty() {
+                return value;
+            }
+        }
     }
+    String::new()
+}
+
+fn parse(root: &Value, now: u64) -> Result<Credential, &'static str> {
+    let disabled = match root.get("disabled") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(Value::String(value)) => match value.trim() {
+            "1" | "t" | "T" | "TRUE" | "true" | "True" => true,
+            "0" | "f" | "F" | "FALSE" | "false" | "False" => false,
+            _ => return Err("authentication file has an invalid disabled value"),
+        },
+        Some(_) => return Err("authentication file has an invalid disabled value"),
+    };
+    if disabled {
+        return Err("authentication file is disabled");
+    }
+
+    let tokens = root.get("tokens").filter(|v| v.is_object()).unwrap_or(root);
+    let access_token = credential_field(tokens, root, &["access_token", "access"]);
     if access_token.is_empty() {
         return Err("authentication file is missing access_token");
     }
-    let id_token = string(tokens, "id_token");
-    let mut account_id = string(tokens, "account_id");
-    if account_id.is_empty() {
-        account_id = string(root, "account_id");
-    }
+    let id_token = credential_field(tokens, root, &["id_token"]);
+    let account_id = credential_field(tokens, root, &["account_id", "chatgpt_account_id"]);
     if let Some(exp) = jwt_exp(&access_token) {
         if exp <= now {
             return Err("authentication access_token has expired; update the selected auth file");
@@ -190,6 +210,208 @@ mod tests {
             assert!(!out.contains("NEVER_SEND"));
         }
     }
+    #[test]
+    fn rejects_disabled_boolean_and_cpa_string_values() {
+        for value in [
+            json!(true),
+            json!("1"),
+            json!("t"),
+            json!("T"),
+            json!("TRUE"),
+            json!("true"),
+            json!("True"),
+            json!(" \ttrue\n"),
+            json!("\u{00a0}True\u{2003}"),
+        ] {
+            let input = json!({"disabled": value, "access_token": "token"});
+            assert!(matches!(
+                parse(&input, 1),
+                Err("authentication file is disabled")
+            ));
+        }
+        assert!(matches!(
+            parse(&json!({"disabled": true}), 1),
+            Err("authentication file is disabled")
+        ));
+        assert!(matches!(
+            parse(
+                &json!({"disabled": true, "tokens": {"disabled": false, "access_token": "token"}}),
+                1
+            ),
+            Err("authentication file is disabled")
+        ));
+    }
+
+    #[test]
+    fn accepts_absent_and_false_disabled_values() {
+        assert!(parse(&json!({"access_token": "token"}), 1).is_ok());
+        for value in [
+            json!(false),
+            json!("0"),
+            json!("f"),
+            json!("F"),
+            json!("FALSE"),
+            json!("false"),
+            json!("False"),
+            json!(" \tfalse\n"),
+        ] {
+            let input = json!({"disabled": value, "access_token": "token"});
+            assert!(parse(&input, 1).is_ok());
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_disabled_values() {
+        for value in [
+            json!(null),
+            json!(0),
+            json!(1),
+            json!([]),
+            json!({}),
+            json!(""),
+            json!(" \t"),
+            json!("yes"),
+            json!("TrUe"),
+        ] {
+            let input = json!({"disabled": value, "access_token": "token"});
+            assert!(matches!(
+                parse(&input, 1),
+                Err("authentication file has an invalid disabled value")
+            ));
+        }
+    }
+
+    #[test]
+    fn resolves_account_id_at_each_location() {
+        for (value, expected) in [
+            (
+                json!({"access_token":"token", "account_id":"root-account"}),
+                "root-account",
+            ),
+            (
+                json!({"access_token":"token", "chatgpt_account_id":"root-chatgpt"}),
+                "root-chatgpt",
+            ),
+            (
+                json!({"tokens":{"access_token":"token", "account_id":"nested-account"}}),
+                "nested-account",
+            ),
+            (
+                json!({"tokens":{"access_token":"token", "chatgpt_account_id":"nested-chatgpt"}}),
+                "nested-chatgpt",
+            ),
+        ] {
+            assert_eq!(parse(&value, 1).unwrap().account_id, expected);
+        }
+    }
+
+    #[test]
+    fn prioritizes_nested_account_fields_then_root_fields() {
+        let value = json!({
+            "access_token": "token",
+            "account_id": "root-account",
+            "chatgpt_account_id": "root-chatgpt",
+            "tokens": {
+                "account_id": "nested-account",
+                "chatgpt_account_id": "nested-chatgpt"
+            }
+        });
+        assert_eq!(parse(&value, 1).unwrap().account_id, "nested-account");
+
+        let value = json!({
+            "access_token": "token",
+            "account_id": "root-account",
+            "chatgpt_account_id": "root-chatgpt",
+            "tokens": {"account_id": "  ", "chatgpt_account_id": "nested-chatgpt"}
+        });
+        assert_eq!(parse(&value, 1).unwrap().account_id, "nested-chatgpt");
+
+        let value = json!({
+            "access_token": "token",
+            "account_id": "root-account",
+            "chatgpt_account_id": "root-chatgpt",
+            "tokens": {"account_id": null, "chatgpt_account_id": " "}
+        });
+        assert_eq!(parse(&value, 1).unwrap().account_id, "root-account");
+
+        let value = json!({
+            "access_token": "token",
+            "account_id": " ",
+            "chatgpt_account_id": "root-chatgpt",
+            "tokens": {}
+        });
+        assert_eq!(parse(&value, 1).unwrap().account_id, "root-chatgpt");
+    }
+
+    #[test]
+    fn prioritizes_nested_access_and_falls_back_to_root() {
+        let value = json!({
+            "access_token": "root-token",
+            "access": "root-access",
+            "tokens": {"access_token": "nested-token", "access": "nested-access"}
+        });
+        assert_eq!(parse(&value, 1).unwrap().access_token, "nested-token");
+
+        let value = json!({
+            "access_token": "root-token",
+            "tokens": {"access_token": " ", "access": "nested-access"}
+        });
+        assert_eq!(parse(&value, 1).unwrap().access_token, "nested-access");
+
+        let value = json!({
+            "access_token": "root-token",
+            "access": "root-access",
+            "tokens": {"access_token": " ", "access": null}
+        });
+        assert_eq!(parse(&value, 1).unwrap().access_token, "root-token");
+
+        let value = json!({"access": "root-access", "tokens": {}});
+        assert_eq!(parse(&value, 1).unwrap().access_token, "root-access");
+
+        let value = json!({"access_token": "root-token", "tokens": null});
+        assert_eq!(parse(&value, 1).unwrap().access_token, "root-token");
+    }
+
+    #[test]
+    fn checks_expiry_of_selected_access_token() {
+        let expired = format!("x.{}.x", URL_SAFE_NO_PAD.encode(br#"{"exp":100}"#));
+        let fallback = json!({"access_token": expired, "tokens": {}});
+        assert!(matches!(
+            parse(&fallback, 100),
+            Err("authentication access_token has expired; update the selected auth file")
+        ));
+
+        let preferred = json!({
+            "access_token": "root-token",
+            "tokens": {"access_token": fallback["access_token"]}
+        });
+        assert!(matches!(
+            parse(&preferred, 100),
+            Err("authentication access_token has expired; update the selected auth file")
+        ));
+    }
+
+    #[test]
+    fn prioritizes_nested_id_token_and_falls_back_to_root() {
+        let value = json!({
+            "access_token": "token", "id_token": "root-id", "tokens": {"id_token": "nested-id"}
+        });
+        assert_eq!(parse(&value, 1).unwrap().id_token, "nested-id");
+
+        for tokens in [
+            json!({}),
+            json!({"id_token": "  "}),
+            json!({"id_token": null}),
+        ] {
+            let value = json!({"access_token": "token", "id_token": "root-id", "tokens": tokens});
+            assert_eq!(parse(&value, 1).unwrap().id_token, "root-id");
+        }
+        assert!(parse(&json!({"access_token": "token"}), 1)
+            .unwrap()
+            .id_token
+            .is_empty());
+    }
+
     #[test]
     fn rejects_missing_expired_and_invalid_time() {
         assert!(parse(&json!({}), 1).is_err());

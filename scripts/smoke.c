@@ -52,7 +52,9 @@ int main(int argc, char **argv) {
         goto done;
     }
     buffer response = {0};
-    if (plugin.call("plugin.register", NULL, 0, &response) == 0 && response.ptr && response.len) {
+    const char lifecycle[] = "{\"schema_version\":6}";
+    if (plugin.call("plugin.register", (const uint8_t *)lifecycle, sizeof(lifecycle) - 1, &response) == 0 &&
+        response.ptr && response.len) {
         char *json = malloc(response.len + 1);
         if (json) {
             memcpy(json, response.ptr, response.len);

@@ -29,7 +29,7 @@ import {
   truncateTextHeadTail,
 } from "./aeon-client.mjs"
 
-function classifyProtocolErrorInternal(protocol, err) {
+export function classifyProtocolError(protocol, err) {
   const embedded = parseEmbeddedUpstreamError(err)
   const rawMsg = embedded?.message || err?.message || String(err || "Upstream error")
   const infoCode = String(err?.codexErrorInfo || "")
@@ -171,13 +171,6 @@ function classifyProtocolErrorInternal(protocol, err) {
     retryAfter,
     isContextOverflow: false,
   }
-}
-
-export function classifyProtocolError(protocol, err) {
-  const result = classifyProtocolErrorInternal(protocol, err)
-  const code = result.isContextOverflow ? "context_length_exceeded" : result.httpStatus === 429 ? "rate_limit_exceeded" : result.httpStatus === 401 ? "invalid_api_key" : result.httpStatus === 403 ? "permission_denied" : result.httpStatus < 500 ? "invalid_request_error" : "server_error"
-  const type = result.httpStatus === 429 ? "rate_limit_error" : result.httpStatus === 401 ? "authentication_error" : result.httpStatus === 403 ? "permission_error" : result.httpStatus < 500 ? "invalid_request_error" : protocol === "anthropic" ? "api_error" : "server_error"
-  return { httpStatus: result.httpStatus, code, type, message: "Upstream request failed", retryAfter: "", isContextOverflow: result.isContextOverflow }
 }
 
 export function buildProtocolErrorResponse(protocol, err) {
@@ -474,7 +467,22 @@ function appendTurnInputInstruction(items, directive) {
   return cloned
 }
 
-function maybeLogSchemaDebug() {}
+function maybeLogSchemaDebug(protocol, meta) {
+  if (process.env.CODEX_AEON_DEBUG_SCHEMA !== "1" || !meta) return
+  try {
+    console.error(
+      "[codex-aeon][schema]",
+      JSON.stringify({
+        protocol,
+        name: meta.name,
+        strict: meta.strict,
+        mode: meta.mode,
+        incomingSchema: meta.incomingSchema,
+        upstreamOutputSchema: meta.upstreamOutputSchema ?? null,
+      }),
+    )
+  } catch {}
+}
 
 /**
  * Resolves OpenAI json_schema structured output configuration against Codex Cloud's
@@ -2270,14 +2278,9 @@ async function executeImageModelAsProtocolRequest(
     async start(controller) {
       const emit = (chunk) => {
         if (cancelled) return
-        const bytes = encoder.encode(chunk)
-        if (bytes.byteLength > controller.desiredSize) {
-          cancelled = true
-          controller.error(new Error("Protocol stream buffer limit exceeded"))
-          streamCtl.abort()
-          return
-        }
-        controller.enqueue(bytes)
+        try {
+          controller.enqueue(encoder.encode(chunk))
+        } catch {}
       }
       keepalive = setInterval(() => {
         if (cancelled) return
@@ -2533,7 +2536,7 @@ async function executeImageModelAsProtocolRequest(
       }
       streamCtl.abort()
     },
-  }, { highWaterMark: 1024 * 1024, size: (chunk) => chunk.byteLength })
+  })
 
   return new Response(bodyStream, {
     status: 200,
@@ -2947,14 +2950,9 @@ export async function executeProtocolRequest(
     async start(controller) {
       const emit = (chunk) => {
         if (cancelled) return
-        const bytes = encoder.encode(chunk)
-        if (bytes.byteLength > controller.desiredSize) {
-          cancelled = true
-          controller.error(new Error("Protocol stream buffer limit exceeded"))
-          streamCtl.abort()
-          return
-        }
-        controller.enqueue(bytes)
+        try {
+          controller.enqueue(encoder.encode(chunk))
+        } catch {}
       }
       keepalive = setInterval(() => {
         if (cancelled) return
@@ -3797,7 +3795,7 @@ export async function executeProtocolRequest(
         streamGen.return?.().catch?.(() => {})
       }
     },
-  }, { highWaterMark: 1024 * 1024, size: (chunk) => chunk.byteLength })
+  })
 
   return new Response(bodyStream, {
     status: 200,

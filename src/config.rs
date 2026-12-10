@@ -3,9 +3,9 @@ use std::path::Path;
 
 pub const PROVIDER: &str = "dot";
 
-// Bridge model identifiers from vendored constants.mjs DEFAULT_MODELS. The registrar exposes
-// every one of these as `dot/<id>`; no image model is registered because this adapter does not
-// translate image endpoints.
+// Bridge model identifiers from the vendored constants.mjs catalogue. The registrar exposes
+// every one of these as `dot/<id>`, including the image model, which the worker routes to the
+// native Codex image endpoints instead of a text thread.
 pub const MODELS: &[(&str, &str, u64)] = &[
     ("gpt-6.2-sol", "GPT-6.2-Sol", 500_000),
     ("gpt-6.2-astra", "GPT-6.2-Astra", 272_000),
@@ -15,6 +15,7 @@ pub const MODELS: &[(&str, &str, u64)] = &[
     ("gpt-6-luna", "GPT-6-Luna", 272_000),
     ("gpt-6-astra", "GPT-6-Astra", 272_000),
     ("gpt-5.6-luna", "GPT-5.6-Luna", 272_000),
+    ("gpt-image-2", "GPT Image 2", 272_000),
 ];
 
 pub const PREFIX: &str = "dot/";
@@ -176,9 +177,9 @@ mod tests {
     }
 
     #[test]
-    fn registers_eight_text_models() {
-        assert_eq!(MODELS.len(), 8);
+    fn registers_the_bridge_catalogue() {
+        assert_eq!(MODELS.len(), 9);
         assert!(base_model("gpt-6.2-sol"));
-        assert!(!base_model("gpt-image-2-codex"));
+        assert!(base_model("gpt-image-2"));
     }
 }

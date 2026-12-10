@@ -2,13 +2,29 @@
 
 Source: https://github.com/DaBinBinah/chatgpt-dot-bridge
 
-Revision: `1d4289f37e4ca927465ed01d415993b3d4c945ae` (MIT; see LICENSE).
+Revision: `1d4289f37e4ca927465ed01d415993b3d4c945ae` (v0.2.10, MIT; see `LICENSE`).
 
-Only `constants.mjs`, `aeon-client.mjs`, `translator.mjs`, and the JWT metadata helpers from `auth.mjs` are included. Local changes:
+`lib/` is an unmodified copy of that revision's `lib/` directory: `constants.mjs`,
+`auth.mjs`, `aeon-client.mjs`, `translator.mjs`, and `store.mjs`. All five modules
+import only Node.js built-ins, so the worker runs them without an install step.
 
-- Remove credential-file access, OAuth refresh, and schema debug logging.
-- Return an error for a missing or invalid previous response mapping rather than starting a fresh thread.
-- Restrict protocol errors to fixed messages and types to prevent upstream errors leaking credentials.
-- Apply a one-megabyte output stream queue limit; terminate and abort upstream when exceeded.
+The plugin does not use the bridge's Magpie entry points (`index.mjs`, `server.mjs`,
+`opencode.mjs`, `page/`, `panel/`, `ui/`). Those serve a local gateway and web console
+that CLIProxyAPI already provides. The worker imports `translator.mjs` for protocol
+translation, `aeon-client.mjs` for the Dot transport, and `constants.mjs` for the
+model catalogue.
 
-The CPA host HTTP implementation follows redirects internally; the worker can restrict the URL sent to the host but cannot inspect or restrict redirect hops. The host also invokes its request recorder with the original headers and body. A host-side redirect and log-redaction policy is required for stronger guarantees.
+Local behaviour that differs from the upstream entry points, applied by
+`worker/index.mjs` rather than by editing the vendored files:
+
+- Credentials come from the configured authentication file through the plugin, so the
+  bridge's OAuth refresh and credential-file access paths are never called.
+- Every upstream HTTP request goes through the CLIProxyAPI host callbacks, which
+  restricts the worker to the Codex Cloud endpoint allowlist and lets the host apply
+  its own proxy, timeout, and logging policy. The host follows redirects internally;
+  the worker can only validate the first URL.
+- Protocol errors returned to clients use fixed messages and status codes so upstream
+  error text cannot leak credentials.
+
+`store.mjs` is vendored for completeness; the plugin's own session correlation lives in
+`worker/session.mjs`.
