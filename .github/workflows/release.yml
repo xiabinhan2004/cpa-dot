@@ -175,11 +175,23 @@ jobs:
       - name: Package and smoke test
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          Write-Host "cl: $((Get-Command cl.exe -ErrorAction SilentlyContinue).Source)"
-          Write-Host "node: $((Get-Command node).Source)"
-          node scripts/package.mjs build 2>&1 | ForEach-Object { Write-Host $_ }
-          if ($LASTEXITCODE -ne 0) { throw "package.mjs build failed with exit code $LASTEXITCODE" }
+          $ErrorActionPreference = 'Continue'
+          $report = "packaging-report.txt"
+          "cl: $((Get-Command cl.exe -ErrorAction SilentlyContinue).Source)" | Tee-Object -FilePath $report
+          "node: $((Get-Command node).Source)" | Tee-Object -FilePath $report -Append
+          "where cl.exe:" | Tee-Object -FilePath $report -Append
+          (where.exe cl.exe 2>&1) | Tee-Object -FilePath $report -Append
+          node scripts/package.mjs build 2>&1 | Tee-Object -FilePath $report -Append
+          $code = $LASTEXITCODE
+          "exit=$code" | Tee-Object -FilePath $report -Append
+          exit $code
+      - name: Upload packaging diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-${{ matrix.arch }}-diagnostics
+          path: packaging-report.txt
+          if-no-files-found: warn
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-${{ matrix.arch }}
