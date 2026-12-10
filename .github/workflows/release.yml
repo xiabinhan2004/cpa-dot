@@ -250,7 +250,7 @@ jobs:
         with:
           path: release
           merge-multiple: true
-      - name: Verify assets and create draft
+      - name: Verify assets and publish
         shell: bash
         run: |
           set -euo pipefail
@@ -274,4 +274,7 @@ jobs:
           test "${#archives[@]}" -eq "${#assets[@]}"
           sha256sum "${assets[@]}" > checksums.txt
           sha256sum -c checksums.txt
-          gh release create "$TAG" "${assets[@]}" checksums.txt --draft --verify-tag --target "$EXPECTED_SHA" --generate-notes
+          # The plugin store and direct downloads need a published release, so publish here
+          # instead of leaving a draft. Re-running on the same tag uploads with --clobber.
+          gh release create "$TAG" "${assets[@]}" checksums.txt --verify-tag --target "$EXPECTED_SHA" --generate-notes \
+            || gh release upload "$TAG" "${assets[@]}" checksums.txt --clobber
