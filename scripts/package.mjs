@@ -35,7 +35,10 @@ const platforms = {
 function command(name, args, options = {}) {
   const result = spawnSync(name, args, { cwd: root, encoding: 'utf8', ...options })
   if (result.error) throw result.error
-  if (result.status !== 0) throw new Error(`${name} failed with exit code ${result.status}\n${result.stderr ?? ''}`)
+  if (result.status !== 0) {
+    const output = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim()
+    throw new Error(`${name} failed with exit code ${result.status}${output ? `\n${output}` : ''}`)
+  }
   return result.stdout ?? ''
 }
 

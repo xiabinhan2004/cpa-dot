@@ -159,11 +159,17 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           cargo test --locked --target $env:RUST_TARGET
-      - name: Build and package
+      - name: Build release library
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --locked --release --target $env:RUST_TARGET
+      - name: Package and smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "cl: $((Get-Command cl.exe -ErrorAction SilentlyContinue).Source)"
+          Write-Host "node: $((Get-Command node).Source)"
           node scripts/package.mjs build
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
