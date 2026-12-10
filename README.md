@@ -29,13 +29,13 @@ Unprefixed model names are not handled by this plugin; CPA keeps resolving them 
 - One or more Codex/ChatGPT authentication JSON files that contain `access_token` and, when
   available, `account_id`/`id_token`. Both the flat layout and the `tokens`-wrapped layout are read.
   Files are opened on every request, never refreshed, and never modified.
-- The plugin reads only the first configured path; additional paths are retained for reconfiguration
-  identity but are not rotated, scheduled, or used as failover accounts.
+- Choose one path directly, or configure multiple candidates and explicitly select one by index.
+  The plugin does not rotate, schedule, or fail over between accounts.
 
 ## Install
 
 1. Put the platform library in the plugin directory CPA scans, for example
-   `plugins/windows/amd64/dot-v0.1.0.dll`. CPA derives the plugin ID from the file name, so a file
+   `plugins/windows/amd64/dot-v0.1.4.dll`. CPA derives the plugin ID from the file name, so a file
    named `dot-v<version>.<ext>` registers as plugin `dot`, while `cpa_dot.dll` would register as
    `cpa_dot`. Only `<plugins.dir>/<goos>/<goarch>/` and `<plugins.dir>/` are scanned, and a relative
    `plugins.dir` is resolved against the CPA working directory.
@@ -53,7 +53,7 @@ plugins:
       priority: 1
       worker_path: "C:/cpa-dot/worker/index.mjs"      # absolute, must exist
       node_path: "C:/Program Files/nodejs/node.exe"   # optional, defaults to node on PATH
-      auth_path: "C:/cpa-creds/codex-auth.json"       # absolute, read per request
+      auth_path: "C:/cpa-creds/codex-auth.json"       # selected absolute path, read per request
       request_timeout_secs: 300                       # optional, 1-86400
 ```
 
@@ -61,16 +61,21 @@ Use forward slashes or escaped backslashes in those paths. The plugin rejects a 
 `worker_path` and a relative `auth_path`. Configuration is parsed at registration and again on every
 reconfigure, and a changed configuration stops the previous worker.
 
-Alternatively, replace `auth_path` with `auth_paths`, which accepts a YAML array of absolute file paths:
+Alternatively, replace `auth_path` with `auth_paths` and explicitly select a file with `auth_index`:
 
 ```yaml
       auth_paths:
         - "C:/cpa-creds/codex-primary.json"
         - "C:/cpa-creds/codex-secondary.json"
+      auth_index: 1  # zero-based: selects codex-secondary.json; use 0 for the primary
 ```
 
-Only the first file is used. The plugin does not rotate or fall back to later entries, and it does not
-refresh the file itself. Update CPA's selected Codex credential before it expires.
+`auth_index` is required when more than one path is configured. Missing, negative, non-integer, or
+out-of-range selections are rejected rather than selecting another account. A one-file configuration
+remains compatible without `auth_index`. To switch accounts, change the index (or replace `auth_path`)
+and reconfigure CPA; the worker restarts, so its in-memory conversation state is discarded. The
+plugin never falls back to another file or refreshes the selected credential. Existing multi-file
+configurations from 0.1.3 must add `auth_index` before upgrading.
 
 Then request a model with its prefix:
 

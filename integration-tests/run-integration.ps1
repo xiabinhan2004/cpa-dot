@@ -192,6 +192,8 @@ try {
   Copy-Item -LiteralPath $DotDll -Destination $copiedDll
   Copy-Item -LiteralPath $worker -Destination $copiedWorker
   $authPath = Join-Path $root 'fixture\auth.json'
+  $otherAuthPath = Join-Path $root 'fixture\other-auth.json'
+  Write-Utf8 $otherAuthPath '{"access_token":"wrong-fixture-token","account_id":"wrong-fixture-account"}'
   Write-Utf8 $authPath '{"access_token":"fake-dot-access-token-integration","account_id":"fake-dot-account-integration"}'
 
   $port = Reserve-Port
@@ -237,7 +239,10 @@ plugins:
       priority: 1
       worker_path: $(Json-String $copiedWorker)
       node_path: $(Json-String $NodeExe)
-      auth_path: $(Json-String $authPath)
+      auth_paths:
+        - $(Json-String $otherAuthPath)
+        - $(Json-String $authPath)
+      auth_index: 1
 "@
   Write-Utf8 $configPath $cfg
   $manifest = [ordered]@{

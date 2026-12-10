@@ -48,6 +48,8 @@ try {
     Copy-Item -LiteralPath (Join-Path $repoRoot "worker\$file") -Destination (Join-Path $root "worker\$file")
   }
   $authPath = Join-Path $root 'fixture\auth.json'
+  $otherAuthPath = Join-Path $root 'fixture\other-auth.json'
+  Write-Utf8 $otherAuthPath '{"access_token":"wrong-real-worker-token","account_id":"wrong-real-worker-account"}'
   Write-Utf8 $authPath '{"access_token":"fixture-real-worker-token","account_id":"fixture-real-account"}'
 
   $upstreamPort = Reserve-Port
@@ -105,7 +107,10 @@ plugins:
       priority: 1
       worker_path: "$(& $forward (Join-Path $root 'worker/index.mjs'))"
       node_path: "$(& $forward $NodeExe)"
-      auth_path: "$(& $forward $authPath)"
+      auth_paths:
+        - "$(& $forward $otherAuthPath)"
+        - "$(& $forward $authPath)"
+      auth_index: 1
       request_timeout_secs: 30
 "@
   Write-Utf8 $configPath $cfg
@@ -165,6 +170,10 @@ plugins:
   if ($image.StatusCode -ne 200 -or $image.Content -notmatch 'data:image/png;base64,aGVsbG8=') { throw 'image response was invalid' }
 
   $events = Get-Content $upstreamRecord -ErrorAction SilentlyContinue
+  if ($events | Select-String -SimpleMatch '"method":"InvalidCredential"') { throw 'upstream received the wrong authentication file' }
+  foreach ($event in $events) {
+    if (($event | ConvertFrom-Json).credential -ne 'selected') { throw 'upstream credential was not the selected file' }
+  }
   foreach ($expected in @('"method":"Prewarm"', '"method":"Attach"', '"method":"AddUserMessage"', '"method":"Image"')) {
     if (-not ($events | Select-String -SimpleMatch $expected)) { throw "upstream did not receive $expected" }
   }

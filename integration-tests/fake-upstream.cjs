@@ -31,15 +31,23 @@ const server = http.createServer((req, res) => {
       res.writeHead(400).end();
       return;
     }
+    const authorization = req.headers.authorization;
+    const credential = authorization === 'Bearer fixture-real-worker-token' ? 'selected'
+      : authorization === 'Bearer wrong-real-worker-token' ? 'other' : 'invalid';
+    if (credential !== 'selected') {
+      note({ method: 'InvalidCredential', credential });
+      res.writeHead(401).end();
+      return;
+    }
     if (req.url.startsWith('/backend-api/codex/images/')) {
-      note({ method: 'Image', path: req.url, request: body, authorization: req.headers.authorization ? 'present' : 'missing' });
+      note({ method: 'Image', path: req.url, request: body, credential });
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ data: [{ generation_id: 'fixture-image', b64_json: 'aGVsbG8=' }], output_format: 'png' }));
       return;
     }
     const fullMethod = String(body.method || '');
     const method = fullMethod.includes('/') ? fullMethod.slice(fullMethod.lastIndexOf('/') + 1) : fullMethod;
-    note({ method, request: body.request ?? null, authorization: req.headers.authorization ? 'present' : 'missing' });
+    note({ method, request: body.request ?? null, credential });
 
     if (method === 'Prewarm') {
       threadCounter += 1;

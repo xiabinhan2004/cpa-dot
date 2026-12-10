@@ -190,8 +190,9 @@ fn registration() -> Value {
             "ConfigFields": [
                 { "Name": "worker_path", "Type": "string", "Description": "Absolute path to worker/index.mjs next to the installed plugin." },
                 { "Name": "node_path", "Type": "string", "Description": "Node.js 22 or newer executable; defaults to node on PATH." },
-                { "Name": "auth_path", "Type": "string", "Description": "Absolute path to one Codex/ChatGPT authentication JSON file, read on each request." },
-                { "Name": "auth_paths", "Type": "array", "Description": "Optional absolute authentication file paths; only the first entry is used, with no rotation or failover. Use either auth_path or auth_paths." },
+                { "Name": "auth_path", "Type": "string", "Description": "Absolute path to the selected Codex/ChatGPT authentication JSON file, read on each request." },
+                { "Name": "auth_paths", "Type": "array", "Description": "Optional candidate authentication paths. Use instead of auth_path and set auth_index if there is more than one." },
+                { "Name": "auth_index", "Type": "integer", "Description": "Zero-based index of the selected file in auth_paths; required when multiple files are configured." },
                 { "Name": "request_timeout_secs", "Type": "integer", "Description": "Timeout for response headers and stream inactivity, in seconds (1-86400; default 300)." }
             ]
         },
@@ -274,14 +275,14 @@ fn begin(plan: &Plan, stream_id: Option<&str>) -> Result<Pending, Vec<u8>> {
         return Err(fail("dot_unavailable", "Dot plugin is stopping", Some(503)));
     }
     let config = &state.config;
-    if config.worker_path.is_empty() || config.auth_paths.is_empty() {
+    if config.worker_path.is_empty() || config.auth_path.is_empty() {
         return Err(fail(
             "dot_not_configured",
-            "Dot plugin is not configured: set worker_path and auth_path or auth_paths",
+            "Dot plugin is not configured: set worker_path and auth_path, or auth_paths with auth_index",
             Some(503),
         ));
     }
-    let cred = credential::load(&config.auth_paths[0])
+    let cred = credential::load(&config.auth_path)
         .map_err(|message| fail("dot_auth_unavailable", message, Some(401)))?;
     if state
         .worker
@@ -772,6 +773,11 @@ mod tests {
             json!(["openai", "openai-response", "claude"])
         );
         assert_eq!(caps["model_registrar"], true);
+        assert!(value["metadata"]["ConfigFields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field["Name"] == "auth_index" && field["Type"] == "integer"));
         let models = model_list();
         let image = models
             .as_array()
@@ -852,22 +858,39 @@ mod tests {
             .display()
             .to_string()
             .replace('\\', "/");
-        let yaml = format!("enabled: true\npriority: 1\nworker_path: '{path}'\nauth_path: '{path}'\nrequest_timeout_secs: 23\n");
-        let raw =
-            serde_json::to_vec(&json!({"schema_version":6,"config_yaml":STANDARD.encode(yaml)}))
-                .unwrap();
-        for method in ["plugin.register", "plugin.reconfigure"] {
+        let other = std::path::Path::new(&path)
+            .with_file_name("other-auth.json")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let yaml = format!("enabled: true\npriority: 1\nworker_path: '{path}'\nauth_paths: ['{path}', '{other}']\nrequest_timeout_secs: 23\n");
+        let request = |config: &str| {
+            serde_json::to_vec(&json!({"schema_version":6,"config_yaml":STANDARD.encode(config)}))
+                .unwrap()
+        };
+        for (method, index, expected) in [
+            ("plugin.register", 0, &path),
+            ("plugin.reconfigure", 1, &other),
+        ] {
+            let raw = request(&format!("{yaml}auth_index: {index}\n"));
             let response: Value = serde_json::from_slice(&handle(method, &raw)).unwrap();
             assert_eq!(response["ok"], true);
-            assert_eq!(
-                runtime()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .config
-                    .request_timeout_secs,
-                23
-            );
+            let state = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(state.config.request_timeout_secs, 23);
+            assert_eq!(&state.config.auth_path, expected);
         }
+        let response: Value =
+            serde_json::from_slice(&handle("plugin.reconfigure", &request(&yaml))).unwrap();
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error"]["code"], "invalid_config");
+        assert_eq!(
+            runtime()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .config
+                .auth_path,
+            other
+        );
         assert_eq!(
             serde_json::from_slice::<Value>(&handle("plugin.register", br#"{"schema_version":5}"#))
                 .unwrap()["ok"],

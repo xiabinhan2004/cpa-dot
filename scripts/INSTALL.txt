@@ -3,16 +3,17 @@ CPA Dot release contents
 Install Node.js 22 or newer separately; this archive does not contain Node.js.
 
 1. Copy the dynamic library from the archive root into the directory CLIProxyAPI
-   scans, for example plugins/windows/amd64/dot-v0.1.0.dll. CPA derives the
+   scans, for example plugins/windows/amd64/dot-v0.1.4.dll. CPA derives the
    plugin ID from the file name, so dot-v<version>.<ext> registers as plugin
    "dot"; renaming it to cpa_dot.dll would register a different plugin ID.
 2. Extract worker/ somewhere stable.
 3. Configure plugins.configs.dot with an absolute worker_path to
-   worker/index.mjs and an absolute auth_path to an existing Codex/ChatGPT
+   worker/index.mjs and an absolute auth_path to the selected Codex/ChatGPT
    authentication JSON file. Alternatively set auth_paths to an array of
-   absolute paths; only its first entry is used, without rotation or failover.
-   node_path is optional and defaults to node on PATH; request_timeout_secs is
-   optional (1-86400, default 300).
+   absolute candidate paths and set auth_index to the zero-based selected
+   entry; auth_index is required for multiple paths. There is no rotation or
+   failover. node_path is optional and defaults to node on PATH;
+   request_timeout_secs is optional (1-86400, default 300).
 4. Restart CPA and request a model such as dot/gpt-6.2-sol.
 
 The CPA plugin store installs only the root dynamic library, so step 2 is

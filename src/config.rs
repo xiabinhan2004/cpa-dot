@@ -23,7 +23,9 @@ pub const PREFIX: &str = "dot/";
 pub struct Config {
     pub worker_path: String,
     pub node_path: String,
+    pub auth_path: String,
     pub auth_paths: Vec<String>,
+    pub auth_index: Option<usize>,
     pub request_timeout_secs: u64,
 }
 
@@ -32,7 +34,9 @@ impl Default for Config {
         Self {
             worker_path: String::new(),
             node_path: "node".into(),
+            auth_path: String::new(),
             auth_paths: Vec::new(),
+            auth_index: None,
             request_timeout_secs: 300,
         }
     }
@@ -56,6 +60,8 @@ struct RawConfig {
     auth_path: Option<AuthPaths>,
     #[serde(default)]
     auth_paths: Option<Vec<String>>,
+    #[serde(default)]
+    auth_index: Option<usize>,
     #[serde(default)]
     request_timeout_secs: Option<u64>,
     #[serde(default, rename = "enabled")]
@@ -97,6 +103,18 @@ impl RawConfig {
                     .into(),
             );
         }
+        let auth_index = self.auth_index;
+        if auth_paths.len() > 1 && auth_index.is_none() {
+            return Err(
+                "auth_index is required when auth_path or auth_paths contains multiple files"
+                    .into(),
+            );
+        }
+        if let Some(index) = auth_index {
+            if index >= auth_paths.len() {
+                return Err("auth_index is outside the configured authentication file list".into());
+            }
+        }
         let node_path = match self.node_path.trim() {
             "" => "node".to_owned(),
             value => value.to_owned(),
@@ -105,10 +123,13 @@ impl RawConfig {
         if !(1..=86_400).contains(&request_timeout_secs) {
             return Err("request_timeout_secs must be between 1 and 86400".into());
         }
+        let auth_path = auth_paths[auth_index.unwrap_or(0)].clone();
         Ok(Config {
             worker_path,
             node_path,
+            auth_path,
             auth_paths,
+            auth_index,
             request_timeout_secs,
         })
     }
@@ -121,7 +142,11 @@ pub fn parse(raw_yaml: &[u8]) -> Result<Config, String> {
     }
     let raw: RawConfig = yaml_serde::from_slice(raw_yaml)
         .map_err(|_| "plugin configuration is not valid YAML or has unknown fields")?;
-    if raw.worker_path.trim().is_empty() && raw.auth_path.is_none() && raw.auth_paths.is_none() {
+    if raw.worker_path.trim().is_empty()
+        && raw.auth_path.is_none()
+        && raw.auth_paths.is_none()
+        && raw.auth_index.is_none()
+    {
         if raw
             .request_timeout_secs
             .is_some_and(|n| !(1..=86_400).contains(&n))
@@ -178,26 +203,49 @@ mod tests {
     }
 
     #[test]
-    fn accepts_single_or_multiple_auth_paths_in_order() {
+    fn selects_configured_authentication_file_explicitly() {
         let yaml = valid_yaml();
         let single = parse(yaml.as_bytes()).unwrap();
-        assert_eq!(single.auth_paths.len(), 1);
-        let replacement = format!(
-            "auth_paths: [\"{}\", \"{}\"]",
-            single.auth_paths[0], single.auth_paths[0]
-        );
-        let original = format!("auth_path: \"{}\"", single.auth_paths[0]);
-        let many = parse(yaml.replace(&original, &replacement).as_bytes()).unwrap();
-        assert_eq!(
-            many.auth_paths,
-            vec![single.auth_paths[0].clone(), single.auth_paths[0].clone()]
-        );
-        let sequence = parse(
-            yaml.replace(&original, &replacement.replace("auth_paths:", "auth_path:"))
+        let first = single.auth_path.clone();
+        let second = Path::new(&first)
+            .with_file_name("other-auth.json")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let original = format!("auth_path: \"{first}\"");
+        let replacement = format!("auth_paths: [\"{first}\", \"{second}\"]");
+        let many = yaml.replace(&original, &replacement);
+
+        assert_eq!(single.auth_paths, vec![first.clone()]);
+        assert_eq!(single.auth_index, None);
+        assert!(parse(many.as_bytes())
+            .unwrap_err()
+            .contains("auth_index is required"));
+        for (index, expected) in [(0, &first), (1, &second)] {
+            let selected = parse(format!("{many}auth_index: {index}\n").as_bytes()).unwrap();
+            assert_eq!(&selected.auth_path, expected);
+            assert_eq!(selected.auth_index, Some(index));
+            let sequence = parse(
+                format!(
+                    "{}auth_index: {index}\n",
+                    many.replace("auth_paths:", "auth_path:")
+                )
                 .as_bytes(),
-        )
-        .unwrap();
-        assert_eq!(sequence.auth_paths, many.auth_paths);
+            )
+            .unwrap();
+            assert_eq!(sequence, selected);
+        }
+        assert!(parse(format!("{many}auth_index: 2\n").as_bytes()).is_err());
+        assert!(parse(format!("{many}auth_index: -1\n").as_bytes()).is_err());
+        assert!(parse(format!("{many}auth_index: 1.5\n").as_bytes()).is_err());
+        assert!(parse(format!("{many}auth_index: null\n").as_bytes()).is_err());
+        assert!(parse(format!("{yaml}auth_index: 1\n").as_bytes()).is_err());
+        assert_eq!(
+            parse(format!("{yaml}auth_index: 0\n").as_bytes())
+                .unwrap()
+                .auth_path,
+            first
+        );
         assert!(parse(format!("{yaml}auth_paths: []\n").as_bytes()).is_err());
         assert!(parse(yaml.replace(&original, "auth_paths: []").as_bytes()).is_err());
         assert!(parse(
@@ -206,6 +254,7 @@ mod tests {
         )
         .is_err());
         assert!(parse(yaml.replace(&original, "auth_paths: [\"\"]").as_bytes()).is_err());
+        assert!(parse(b"auth_index: 0\n").is_err());
     }
 
     #[test]
