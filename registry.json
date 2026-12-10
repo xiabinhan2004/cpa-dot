@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "id": "dot",
+      "name": "CPA Dot",
+      "description": "Serves ChatGPT Dot (Codex Cloud) models through an existing Codex or ChatGPT authentication file, with Chat Completions, Responses, and Anthropic Messages support.",
+      "author": "xiabinhan2004",
+      "version": "0.1.2",
+      "repository": "https://github.com/xiabinhan2004/cpa-dot",
+      "homepage": "https://github.com/xiabinhan2004/cpa-dot",
+      "license": "MIT",
+      "tags": [
+        "Provider",
+        "Codex",
+        "ChatGPT",
+        "Executor"
+      ],
+      "install": {
+        "type": "github-release"
+      },
+      "locales": {
+        "zh-CN": {
+          "name": "CPA Dot",
+          "description": "通过已有的 Codex 或 ChatGPT 认证文件提供 ChatGPT Dot（Codex Cloud）模型，支持 Chat Completions、Responses 与 Anthropic Messages 三种协议。"
+        }
+      }
+    }
+  ]
+}
