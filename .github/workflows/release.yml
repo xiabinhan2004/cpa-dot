@@ -170,7 +170,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Write-Host "cl: $((Get-Command cl.exe -ErrorAction SilentlyContinue).Source)"
           Write-Host "node: $((Get-Command node).Source)"
-          node scripts/package.mjs build
+          node scripts/package.mjs build 2>&1 | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) { throw "package.mjs build failed with exit code $LASTEXITCODE" }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-${{ matrix.arch }}
