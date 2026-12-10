@@ -125,11 +125,6 @@ jobs:
             target: x86_64-pc-windows-msvc
             node_arch: x64
             msvc_arch: amd64
-          - arch: arm64
-            runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            node_arch: arm64
-            msvc_arch: amd64_arm64
     env:
       TARGET_OS: windows
       ARCH: ${{ matrix.arch }}
@@ -269,7 +264,7 @@ jobs:
           cd release
           assets=(
             "dot_${version}_linux_amd64.zip" "dot_${version}_linux_arm64.zip"
-            "dot_${version}_windows_amd64.zip" "dot_${version}_windows_arm64.zip"
+            "dot_${version}_windows_amd64.zip"
             "dot_${version}_darwin_amd64.zip" "dot_${version}_darwin_arm64.zip"
             "dot_${version}_freebsd_amd64.zip"
           )
