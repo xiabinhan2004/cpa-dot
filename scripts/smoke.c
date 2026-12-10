@@ -35,7 +35,8 @@ int main(int argc, char **argv) {
     if (!library) { fprintf(stderr, "LoadLibrary failed: %lu\n", (unsigned long)GetLastError()); return 1; }
     FARPROC symbol = GetProcAddress(library, "cliproxy_plugin_init");
     init_fn init = NULL;
-    if (sizeof(symbol) != sizeof(init)) { FreeLibrary(library); return 1; }
+    /* memcpy rather than a cast keeps /W4 quiet about function-pointer conversions. */
+    _Static_assert(sizeof(symbol) == sizeof(init), "FARPROC and init_fn must have equal size");
     memcpy(&init, &symbol, sizeof(init));
 #else
     void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
