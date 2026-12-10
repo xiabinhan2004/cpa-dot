@@ -115,8 +115,10 @@ async function workerSmoke(entry) {
     child.on('exit', code => {
       clearTimeout(timer)
       try {
-        const ready = JSON.parse(output.split('\n')[0])
-        if (code !== 0 || ready.type !== 'ready' || ready.version !== 1) throw new Error(`Unexpected worker startup (${code}): ${error}`)
+        const first = output.split('\n')[0].trim()
+        if (!first) throw new Error(`Packaged worker exited (${code}) without a ready line: ${error.trim() || '<no stderr>'}`)
+        const ready = JSON.parse(first)
+        if (code !== 0 || ready.type !== 'ready' || ready.version !== 1) throw new Error(`Unexpected worker startup (${code}): ${error.trim() || first}`)
         resolvePromise()
       } catch (reason) { reject(reason) }
     })
