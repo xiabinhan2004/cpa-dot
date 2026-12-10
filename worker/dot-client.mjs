@@ -225,6 +225,15 @@ function closeBody(body) {
   if (body && !body.locked) Promise.resolve(body.cancel()).catch(() => {})
 }
 
+function delay(ms, signal) {
+  if (signal.aborted) return Promise.reject(abortError())
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { signal.removeEventListener("abort", abort); resolve() }, ms)
+    const abort = () => { clearTimeout(timer); reject(abortError()) }
+    signal.addEventListener("abort", abort, { once: true })
+  })
+}
+
 /**
  * Creates a Dot transport using an injected Fetch-compatible function.
  * run/continue/resume return async iterables; closing one releases Attach but leaves the cloud turn intact.
@@ -354,15 +363,29 @@ export function createDotClient({ fetchImpl, credential } = {}) {
       reader.releaseLock()
     }
   }
+  /**
+   * A retryable upstream error ends the current Attach stream, so the turn has to
+   * be followed on a fresh Attach. Only errors the upstream marks willRetry are
+   * reattached; every other error is terminal. Replayed notifications are dropped
+   * by tracking completed item ids, which keeps text deltas from doubling.
+   */
+  const MAX_REATTACH = 5
   async function* processStream(body, threadId, turnId, answered, signal) {
     let usage = null
     let contextWindow = null
     const messageText = new Map()
     const seenCalls = new Map()
     const images = new Map()
+    const completedItems = new Set()
     let index = 0
+    let reattaches = 0
     yield { type: "thread", threadId, turnId }
-    for await (const frame of envelopes(body, signal)) {
+    let current = body
+    let finished = false
+    while (!finished) {
+      let retry = false
+      try {
+        for await (const frame of envelopes(current, signal)) {
       if (!isObject(frame)) throw new DotError("Invalid Dot stream envelope", { httpStatus: 502 })
       if (frame.error) throw upstreamError(frame.error, "Dot stream error")
       if (frame.result?.error) throw upstreamError(frame.result.error, "Dot stream error")
@@ -403,7 +426,10 @@ export function createDotClient({ fetchImpl, credential } = {}) {
       if (name === "threadTokenUsageUpdated" && !eventTurn && p.threadId !== threadId) {
         throw new DotError("Dot token usage is missing its threadId and turnId", { httpStatus: 502 })
       }
-      if (name === "error") throw upstreamError(p.error ?? p, "Dot turn error")
+      if (name === "error") {
+        if (p.willRetry === true) { retry = true; break }
+        throw upstreamError(p.error ?? p, "Dot turn error")
+      }
       if (name === "itemAgentMessageDelta") {
         if (typeof p.delta !== "string" || typeof p.itemId !== "string" || !p.itemId) throw new DotError("Invalid Dot text delta", { httpStatus: 502 })
         messageText.set(p.itemId, (messageText.get(p.itemId) ?? "") + p.delta)
@@ -426,6 +452,8 @@ export function createDotClient({ fetchImpl, credential } = {}) {
       } else if (name === "itemCompleted" && p.item?.agentMessage) {
         const message = p.item.agentMessage
         if (typeof message.id !== "string" || !message.id || typeof message.text !== "string") throw new DotError("Invalid Dot completed message", { httpStatus: 502 })
+        if (completedItems.has(message.id)) continue
+        completedItems.add(message.id)
         if (messageText.has(message.id)) {
           if (messageText.get(message.id) !== message.text) throw new DotError("Dot completed message conflicts with text deltas", { httpStatus: 502 })
         } else {
@@ -442,13 +470,29 @@ export function createDotClient({ fetchImpl, credential } = {}) {
           throw upstreamError(p.turn?.error, `Dot turn ended with status ${p.turn?.status ?? "missing"}`)
         }
         yield { type: "completed", threadId, turnId, usage, contextWindow, images: [...images.values()] }
-        return
+        finished = true
+        break
       } else {
         yield { type: "notification", name, params: p }
       }
+        }
+      } catch (error) {
+        if (signal.aborted) throw abortError()
+        // A retryable turn error tears down the stream, so the reconnect itself surfaces
+        // as a transport failure. Treat that as retryable only when a retry was requested.
+        if (!retry) throw error
+      }
+      if (finished) break
+      if (!retry) {
+        if (signal.aborted) throw abortError()
+        throw new DotError("Dot Attach ended before turn completion", { httpStatus: 502 })
+      }
+      if (reattaches >= MAX_REATTACH) throw new DotError("Dot Attach reconnect limit reached", { httpStatus: 502 })
+      reattaches += 1
+      closeBody(current)
+      await delay(Math.min(250 * 2 ** (reattaches - 1), 4000), signal)
+      current = await attach(threadId, signal)
     }
-    if (signal.aborted) throw abortError()
-    throw new DotError("Dot Attach ended before turn completion", { httpStatus: 502 })
   }
   async function* run(request, { signal } = {}, continuing = false) {
     const { prewarm, add } = prepareRequest(request, continuing)

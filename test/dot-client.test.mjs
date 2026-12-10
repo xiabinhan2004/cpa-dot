@@ -290,3 +290,36 @@ test("unsupported server requests and ambiguous turn events fail explicitly", as
   const noTurn = makeFixture({ frames: [notification("itemAgentMessageDelta", { itemId: "x", delta: "ambiguous" })] })
   await assert.rejects(collect(noTurn.client.run(normalRequest)), /missing turnId/)
 })
+
+const retryable = (message = "Reconnecting... 1/5") => notification("error", { threadId: "thread-1", turnId: "turn-1", willRetry: true, error: { message } })
+
+test("a retryable turn error reattaches and continues the same turn", async () => {
+  const f = makeFixture({ attachFrames: [[text("ok"), retryable()], [text(" again"), completed()]] })
+  const events = await collect(f.client.run(normalRequest))
+  assert.equal(f.calls.filter((call) => call.method === "Attach").length, 2)
+  assert.equal(f.calls.filter((call) => call.method === "AddUserMessage").length, 1)
+  assert.equal(events.filter((event) => event.type === "text_delta").map((event) => event.delta).join(""), "ok again")
+  assert.equal(events.at(-1).type, "completed")
+})
+
+test("a reattached stream drops completed messages it replays", async () => {
+  const completedMessage = notification("itemCompleted", { threadId: "thread-1", turnId: "turn-1", item: { agentMessage: { id: "item-1", text: "ok" } } })
+  const f = makeFixture({ attachFrames: [[text("ok"), retryable()], [completedMessage, completed()]] })
+  const events = await collect(f.client.run(normalRequest))
+  assert.equal(events.filter((event) => event.type === "text_delta").length, 1)
+  assert.equal(events.at(-1).type, "completed")
+})
+
+test("a non-retryable turn error is terminal", async () => {
+  const fatal = notification("error", { threadId: "thread-1", turnId: "turn-1", willRetry: false, error: { message: "bad model" } })
+  const f = makeFixture({ frames: [fatal] })
+  await assert.rejects(collect(f.client.run(normalRequest)), /bad model/)
+  assert.equal(f.calls.filter((call) => call.method === "Attach").length, 1)
+})
+
+test("reattach gives up after the retry limit", async () => {
+  const f = makeFixture({ attachFrames: Array.from({ length: 6 }, () => [retryable()]) })
+  await assert.rejects(collect(f.client.run(normalRequest)), /reconnect limit reached/)
+  assert.equal(f.calls.filter((call) => call.method === "Attach").length, 6)
+})
+
