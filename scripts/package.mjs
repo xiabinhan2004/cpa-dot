@@ -42,6 +42,16 @@ function command(name, args, options = {}) {
   return result.stdout ?? ''
 }
 
+/** Resolve a Windows tool through PATH, reporting the search paths when it is absent. */
+function resolveWindowsTool(name) {
+  const found = spawnSync('where.exe', [name], { encoding: 'utf8' })
+  const first = (found.stdout ?? '').split(/\r?\n/).map(line => line.trim()).find(Boolean)
+  if (found.status !== 0 || !first) {
+    throw new Error(`${name} is not on PATH; searched: ${(process.env.PATH ?? '').split(';').filter(Boolean).length} entries`)
+  }
+  return first
+}
+
 async function regularFile(file) {
   const stat = await lstat(file)
   if (!stat.isFile()) throw new Error(`Expected a regular file: ${file}`)
@@ -137,7 +147,7 @@ async function main() {
     await copy(join(root, 'LICENSE'), join(stage, 'LICENSE'))
     for (const file of payload) await copy(join(root, file), join(stage, file))
     if (process.platform === 'win32') {
-      command('cl.exe', ['/nologo', '/std:c11', '/W4', '/WX', '/O2', `/Fe:${smoke}`, `/Fo:${join(scratch, 'smoke.obj')}`, join(root, 'scripts', 'smoke.c')])
+      command(resolveWindowsTool('cl.exe'), ['/nologo', '/std:c11', '/W4', '/WX', '/O2', `/Fe:${smoke}`, `/Fo:${join(scratch, 'smoke.obj')}`, join(root, 'scripts', 'smoke.c')])
     } else {
       command('cc', ['-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', join(root, 'scripts', 'smoke.c'), ...(process.platform === 'linux' ? ['-ldl'] : []), '-o', smoke])
     }
