@@ -136,29 +136,35 @@ jobs:
       RUST_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+      # msvc-dev-cmd rewrites PATH, so Node must be installed afterwards to stay on it.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22.24.0
           architecture: ${{ matrix.node_arch }}
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
-        with:
-          arch: ${{ matrix.msvc_arch }}
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.98.1
           targets: ${{ matrix.target }}
-      - name: Test and package
+      - name: Run Node tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          node --version
           node --test "test/*.test.mjs"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Rust tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           cargo test --locked --target $env:RUST_TARGET
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           cargo build --locked --release --target $env:RUST_TARGET
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/package.mjs build
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-${{ matrix.arch }}
