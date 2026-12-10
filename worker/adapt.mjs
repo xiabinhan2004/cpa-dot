@@ -60,6 +60,28 @@ function emptyExtra(value, path) {
   if (names.length) unsupported(`${path}.${names[0]}`)
 }
 
+function requestExtra(request) {
+  const extra = structuredClone(request.extra ?? {})
+  for (const name of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) {
+    if (extra[name] == null) continue
+    if (!Number.isSafeInteger(extra[name]) || extra[name] <= 0) fail(`request.${name}`, "expected a positive integer")
+    // The cloud turn has no output-token limit field; retain the API value as advisory.
+    delete extra[name]
+  }
+  if (request.protocol === "chat" && request.output_format !== null) delete extra.response_format
+  const removeNested = (name, field) => {
+    if (!isObject(extra[name])) return
+    delete extra[name][field]
+    if (!Object.keys(extra[name]).length) delete extra[name]
+  }
+  if (request.protocol === "responses") {
+    if (request.output_format !== null) removeNested("text", "format")
+    if (request.reasoning_summary !== null) removeNested("reasoning", "summary")
+  }
+  if (request.protocol === "anthropic" && request.output_format !== null) removeNested("output_config", "format")
+  return extra
+}
+
 function string(value, path, nonempty = false) {
   if (typeof value !== "string" || (nonempty && !value.trim())) {
     fail(path, nonempty ? "expected a non-empty string" : "expected a string")
@@ -344,14 +366,25 @@ function schemaDirective(name, schema) {
  */
 export function resolveOutputSchema(format) {
   if (!format) return { outputSchema: undefined, directive: null }
-  const name = typeof format.name === "string" && format.name.trim() ? format.name.trim() : "json_schema"
-  let schema = format.schema
-  if (schema === undefined && format.type === "json_schema") schema = format.json_schema?.schema
-  if (schema === undefined && format.type === "json_object") return { outputSchema: undefined, directive: null }
-  if (!isObject(schema)) fail("request.response_format.schema", "expected a JSON Schema object")
-  json(schema, "request.response_format.schema")
-  const strict = format.strict === true
-  if (strict || isStrictCompatible(schema)) return { outputSchema: schema, directive: null }
+  object(format, "request.output_format")
+  if (format.type === "text") {
+    keys(format, ["type"], "request.output_format")
+    return { outputSchema: undefined, directive: null }
+  }
+  if (format.type === "json_object") {
+    keys(format, ["type"], "request.output_format")
+    return { outputSchema: undefined, directive: "Respond with only a valid JSON object." }
+  }
+  if (format.type !== "json_schema") unsupported("request.output_format.type")
+  keys(format, ["type", "name", "description", "strict", "schema", "json_schema"], "request.output_format")
+  const spec = format.json_schema === undefined ? format : object(format.json_schema, "request.output_format.json_schema")
+  if (spec !== format) keys(spec, ["name", "description", "strict", "schema"], "request.output_format.json_schema")
+  if (spec.strict !== undefined && typeof spec.strict !== "boolean") fail("request.output_format.strict", "expected a boolean")
+  const name = typeof spec.name === "string" && spec.name.trim() ? spec.name.trim() : "json_schema"
+  const schema = spec.schema
+  if (!isObject(schema)) fail("request.output_format.schema", "expected a JSON Schema object")
+  json(schema, "request.output_format.schema")
+  if (spec.strict === true || isStrictCompatible(schema)) return { outputSchema: schema, directive: null }
   return { outputSchema: undefined, directive: schemaDirective(name, schema) }
 }
 
@@ -476,7 +509,7 @@ export function adaptRequest(request) {
   const model = string(request.model, "request.model", true)
   if (typeof request.stream !== "boolean") fail("request.stream", "expected a boolean")
   if (!Array.isArray(request.messages)) fail("request.messages", "expected an array")
-  emptyExtra(request.extra, "request.extra")
+  emptyExtra(requestExtra(request), "request.extra")
   if (request.raw !== undefined) object(request.raw, "request.raw")
   if (request.previous_response_id !== null) {
     string(request.previous_response_id, "request.previous_response_id", true)
@@ -484,6 +517,12 @@ export function adaptRequest(request) {
   }
   const effort = request.reasoning_effort === null ? null : normalizeEffort(request.reasoning_effort, null)
   if (request.reasoning_effort !== null && effort === null) unsupported("request.reasoning_effort", "expected low, medium, high, xhigh, or max")
+  if (request.reasoning_summary !== null && ![true, false, "auto", "concise", "detailed"].includes(request.reasoning_summary)) {
+    unsupported("request.reasoning_summary", "expected auto, concise, detailed, or a boolean")
+  }
+  if (request.reasoning_summary === "concise" || request.reasoning_summary === "detailed") {
+    unsupported("request.reasoning_summary", "only automatic summaries can be requested")
+  }
   const serviceTier = normalizeServiceTier(request.service_tier, null)
   const contextWindow = normalizeContextWindow(request.context_window, null)
   const { outputSchema, directive } = resolveOutputSchema(request.output_format)

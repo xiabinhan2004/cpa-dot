@@ -21,8 +21,9 @@ function tokens(usage) {
   const take = (names) => {
     const value = names.map((name) => usage[name]).find((entry) => entry !== undefined && entry !== null)
     if (value === undefined) return undefined
-    if (!Number.isSafeInteger(value) || value < 0) throw new TypeError(`Invalid usage ${names[0]}`)
-    return value
+    const count = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value
+    if (!Number.isSafeInteger(count) || count < 0) throw new TypeError(`Invalid usage ${names[0]}`)
+    return count
   }
   const input = take(["input_tokens", "inputTokens", "prompt_tokens", "promptTokens"])
   const output = take(["output_tokens", "outputTokens", "completion_tokens", "completionTokens"])
@@ -148,11 +149,16 @@ function imageList(value) {
 }
 
 function responseImage(id, image) {
-  return { id: image.id || `${id}_image`, type: "image_generation_call", status: "completed", result: image.result }
+  const result = image.result.replace(/^data:image\/(?:png|jpeg|webp);base64,/, "")
+  return { id: image.id || `${id}_image`, type: "image_generation_call", status: "completed", result }
 }
 
 function chatImageUrl(image) {
   return image.result.startsWith("data:") ? image.result : `data:image/png;base64,${image.result}`
+}
+
+function imageMarkdown(image) {
+  return `![Generated Image](${chatImageUrl(image)})`
 }
 
 /**
@@ -176,10 +182,10 @@ export function encodeResponse(protocol, result) {
   const created = Math.floor(Date.now() / 1000)
   let body
   if (protocol === "chat") {
-    const message = { role: "assistant", content: text || null }
+    const content = [text, ...images.map(imageMarkdown)].filter(Boolean).join("\n\n")
+    const message = { role: "assistant", content: content || null }
     if (reasoning) message.reasoning_content = reasoning
     if (calls.length) message.tool_calls = calls.map((call) => ({ id: call.id, type: "function", function: { name: call.name, arguments: call.arguments } }))
-    if (images.length) message.images = images.map((image) => ({ type: "image_url", image_url: { url: chatImageUrl(image) } }))
     body = { id, object: "chat.completion", created, model, choices: [{ index: 0, message, finish_reason: calls.length ? "tool_calls" : "stop" }] }
   } else if (protocol === "responses") {
     const output = []
@@ -193,13 +199,7 @@ export function encodeResponse(protocol, result) {
     if (reasoning) content.push({ type: "thinking", thinking: reasoning })
     if (text) content.push({ type: "text", text })
     for (const call of calls) content.push({ type: "tool_use", id: call.id, name: call.name, input: toolInput(call) })
-    for (const image of images) {
-      const match = /^data:([^;,]+);base64,(.+)$/.exec(image.result)
-      content.push({
-        type: "image",
-        source: match ? { type: "base64", media_type: match[1], data: match[2] } : { type: "base64", media_type: "image/png", data: image.result },
-      })
-    }
+    for (const image of images) content.push({ type: "text", text: imageMarkdown(image) })
     body = { id, type: "message", role: "assistant", model, content, stop_reason: calls.length ? "tool_use" : "end_turn", stop_sequence: null }
   }
   if (usage && protocol !== "responses") body.usage = usage
@@ -312,7 +312,7 @@ export function createStreamEncoder(protocol, options) {
     if (state.images.some((previous) => previous.id === image.id)) throw new TypeError("Duplicate image id")
     state.images.push(image)
     if (protocol === "chat") {
-      out.push(chat({ images: [{ type: "image_url", image_url: { url: chatImageUrl(image) } }] }))
+      out.push(chat({ content: imageMarkdown(image) }))
     } else if (protocol === "responses") {
       const item = responseImage(id, image)
       const output_index = state.responseItems.length
@@ -320,13 +320,7 @@ export function createStreamEncoder(protocol, options) {
       out.push(responses("response.output_item.added", { output_index, item: { ...item, status: "in_progress", result: null } }))
       out.push(responses("response.output_item.done", { output_index, item }))
     } else {
-      closeAnthropicBlock(out)
-      const blockIndex = state.anthropicIndex++
-      const match = /^data:([^;,]+);base64,(.+)$/.exec(image.result)
-      const source = match ? { type: "base64", media_type: match[1], data: match[2] } : { type: "base64", media_type: "image/png", data: image.result }
-      out.push(anthropic("content_block_start", { index: blockIndex, content_block: { type: "image", source: { type: "base64", media_type: "image/png", data: "" } } }))
-      out.push(anthropic("content_block_delta", { index: blockIndex, delta: { type: "image_delta", source } }))
-      out.push(anthropic("content_block_stop", { index: blockIndex }))
+      anthropicDelta("text", imageMarkdown(image), out)
     }
   }
   function finishResponseItems(out) {

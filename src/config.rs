@@ -3,9 +3,8 @@ use std::path::Path;
 
 pub const PROVIDER: &str = "dot";
 
-// Bridge model identifiers from the vendored constants.mjs catalogue. The registrar exposes
-// every one of these as `dot/<id>`, including the image model, which the worker routes to the
-// native Codex image endpoints instead of a text thread.
+// Static model identifiers derived from the reference catalogue. Runtime availability depends
+// on the selected account and the upstream service.
 pub const MODELS: &[(&str, &str, u64)] = &[
     ("gpt-6.2-sol", "GPT-6.2-Sol", 500_000),
     ("gpt-6.2-astra", "GPT-6.2-Astra", 272_000),
@@ -24,7 +23,7 @@ pub const PREFIX: &str = "dot/";
 pub struct Config {
     pub worker_path: String,
     pub node_path: String,
-    pub auth_path: String,
+    pub auth_paths: Vec<String>,
     pub request_timeout_secs: u64,
 }
 
@@ -33,10 +32,17 @@ impl Default for Config {
         Self {
             worker_path: String::new(),
             node_path: "node".into(),
-            auth_path: String::new(),
+            auth_paths: Vec::new(),
             request_timeout_secs: 300,
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum AuthPaths {
+    One(String),
+    Many(Vec<String>),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -47,7 +53,9 @@ struct RawConfig {
     #[serde(default)]
     node_path: String,
     #[serde(default)]
-    auth_path: String,
+    auth_path: Option<AuthPaths>,
+    #[serde(default)]
+    auth_paths: Option<Vec<String>>,
     #[serde(default)]
     request_timeout_secs: Option<u64>,
     #[serde(default, rename = "enabled")]
@@ -69,10 +77,24 @@ impl RawConfig {
         if !Path::new(&worker_path).is_file() {
             return Err("worker_path does not name an existing file".into());
         }
-        let auth_path = self.auth_path.trim().to_owned();
-        if auth_path.is_empty() || !Path::new(&auth_path).is_absolute() {
+        let auth_paths = match (self.auth_path, self.auth_paths) {
+            (Some(_), Some(_)) => return Err("use either auth_path or auth_paths, not both".into()),
+            (Some(AuthPaths::One(path)), None) => vec![path],
+            (Some(AuthPaths::Many(paths)), None) | (None, Some(paths)) => paths,
+            (None, None) => Vec::new(),
+        };
+        let auth_paths: Vec<String> = auth_paths
+            .into_iter()
+            .map(|path| path.trim().to_owned())
+            .collect();
+        if auth_paths.is_empty()
+            || auth_paths
+                .iter()
+                .any(|path| path.is_empty() || !Path::new(path).is_absolute())
+        {
             return Err(
-                "auth_path must be an absolute path to a Codex authentication JSON file".into(),
+                "auth_path or auth_paths must contain absolute Codex authentication JSON paths"
+                    .into(),
             );
         }
         let node_path = match self.node_path.trim() {
@@ -86,7 +108,7 @@ impl RawConfig {
         Ok(Config {
             worker_path,
             node_path,
-            auth_path,
+            auth_paths,
             request_timeout_secs,
         })
     }
@@ -99,7 +121,7 @@ pub fn parse(raw_yaml: &[u8]) -> Result<Config, String> {
     }
     let raw: RawConfig = yaml_serde::from_slice(raw_yaml)
         .map_err(|_| "plugin configuration is not valid YAML or has unknown fields")?;
-    if raw.worker_path.trim().is_empty() && raw.auth_path.trim().is_empty() {
+    if raw.worker_path.trim().is_empty() && raw.auth_path.is_none() && raw.auth_paths.is_none() {
         if raw
             .request_timeout_secs
             .is_some_and(|n| !(1..=86_400).contains(&n))
@@ -153,6 +175,37 @@ mod tests {
         assert!(parse(yaml.as_bytes()).is_err());
         let yaml = format!("{}request_timeout_secs: 1\n", valid_yaml());
         assert_eq!(parse(yaml.as_bytes()).unwrap().request_timeout_secs, 1);
+    }
+
+    #[test]
+    fn accepts_single_or_multiple_auth_paths_in_order() {
+        let yaml = valid_yaml();
+        let single = parse(yaml.as_bytes()).unwrap();
+        assert_eq!(single.auth_paths.len(), 1);
+        let replacement = format!(
+            "auth_paths: [\"{}\", \"{}\"]",
+            single.auth_paths[0], single.auth_paths[0]
+        );
+        let original = format!("auth_path: \"{}\"", single.auth_paths[0]);
+        let many = parse(yaml.replace(&original, &replacement).as_bytes()).unwrap();
+        assert_eq!(
+            many.auth_paths,
+            vec![single.auth_paths[0].clone(), single.auth_paths[0].clone()]
+        );
+        let sequence = parse(
+            yaml.replace(&original, &replacement.replace("auth_paths:", "auth_path:"))
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(sequence.auth_paths, many.auth_paths);
+        assert!(parse(format!("{yaml}auth_paths: []\n").as_bytes()).is_err());
+        assert!(parse(yaml.replace(&original, "auth_paths: []").as_bytes()).is_err());
+        assert!(parse(
+            yaml.replace(&original, "auth_paths: [relative.json]")
+                .as_bytes()
+        )
+        .is_err());
+        assert!(parse(yaml.replace(&original, "auth_paths: [\"\"]").as_bytes()).is_err());
     }
 
     #[test]

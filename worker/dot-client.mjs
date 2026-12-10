@@ -363,12 +363,7 @@ export function createDotClient({ fetchImpl, credential } = {}) {
       reader.releaseLock()
     }
   }
-  /**
-   * A retryable upstream error ends the current Attach stream, so the turn has to
-   * be followed on a fresh Attach. Only errors the upstream marks willRetry are
-   * reattached; every other error is terminal. Replayed notifications are dropped
-   * by tracking completed item ids, which keeps text deltas from doubling.
-   */
+  /** Reattach only before visible output; replayed deltas have no stable sequence IDs. */
   const MAX_REATTACH = 5
   async function* processStream(body, threadId, turnId, answered, signal) {
     let usage = null
@@ -379,6 +374,8 @@ export function createDotClient({ fetchImpl, credential } = {}) {
     const completedItems = new Set()
     let index = 0
     let reattaches = 0
+    let emptyEofRetried = false
+    let emittedOutput = false
     yield { type: "thread", threadId, turnId }
     let current = body
     let finished = false
@@ -409,6 +406,7 @@ export function createDotClient({ fetchImpl, credential } = {}) {
           continue
         }
         seenCalls.set(id, signature)
+        emittedOutput = true
         yield { type: "tool_call", id: callId, callId, name, arguments: args, requestId: id,
           threadId, turnId, namespace: p.namespace ?? "", index: index++ }
         continue
@@ -427,15 +425,22 @@ export function createDotClient({ fetchImpl, credential } = {}) {
         throw new DotError("Dot token usage is missing its threadId and turnId", { httpStatus: 502 })
       }
       if (name === "error") {
-        if (p.willRetry === true) { retry = true; break }
+        if (p.willRetry === true) {
+          if (emittedOutput) throw new DotError("Dot requested reconnect after output; replay is ambiguous", { httpStatus: 502 })
+          retry = true
+          break
+        }
         throw upstreamError(p.error ?? p, "Dot turn error")
       }
       if (name === "itemAgentMessageDelta") {
         if (typeof p.delta !== "string" || typeof p.itemId !== "string" || !p.itemId) throw new DotError("Invalid Dot text delta", { httpStatus: 502 })
+        if (completedItems.has(p.itemId)) continue
         messageText.set(p.itemId, (messageText.get(p.itemId) ?? "") + p.delta)
+        if (p.delta) emittedOutput = true
         yield { type: "text_delta", delta: p.delta, itemId: p.itemId }
       } else if (name === "itemReasoningTextDelta" || name === "itemReasoningSummaryTextDelta") {
         if (typeof p.delta !== "string") throw new DotError("Invalid Dot reasoning delta", { httpStatus: 502 })
+        if (p.delta) emittedOutput = true
         yield { type: "reasoning_delta", delta: p.delta, itemId: p.itemId ?? "", kind: name === "itemReasoningTextDelta" ? "text" : "summary" }
       } else if (name === "itemStarted" && p.item?.imageGeneration) {
         const image = p.item.imageGeneration
@@ -448,6 +453,7 @@ export function createDotClient({ fetchImpl, credential } = {}) {
         const result = typeof image.result === "string" ? image.result : ""
         const revisedPrompt = String(image.revisedPrompt ?? image.revised_prompt ?? "")
         images.set(itemId, { id: itemId, result, revisedPrompt })
+        emittedOutput = true
         yield { type: "image_completed", itemId, status: image.status ?? (result ? "completed" : "failed"), result, revisedPrompt }
       } else if (name === "itemCompleted" && p.item?.agentMessage) {
         const message = p.item.agentMessage
@@ -458,6 +464,7 @@ export function createDotClient({ fetchImpl, credential } = {}) {
           if (messageText.get(message.id) !== message.text) throw new DotError("Dot completed message conflicts with text deltas", { httpStatus: 502 })
         } else {
           messageText.set(message.id, message.text)
+          if (message.text) emittedOutput = true
           yield { type: "text_delta", delta: message.text, itemId: message.id }
         }
       } else if (name === "threadTokenUsageUpdated") {
@@ -485,7 +492,8 @@ export function createDotClient({ fetchImpl, credential } = {}) {
       if (finished) break
       if (!retry) {
         if (signal.aborted) throw abortError()
-        throw new DotError("Dot Attach ended before turn completion", { httpStatus: 502 })
+        if (emittedOutput || emptyEofRetried) throw new DotError("Dot Attach ended before turn completion", { httpStatus: 502 })
+        emptyEofRetried = true
       }
       if (reattaches >= MAX_REATTACH) throw new DotError("Dot Attach reconnect limit reached", { httpStatus: 502 })
       reattaches += 1

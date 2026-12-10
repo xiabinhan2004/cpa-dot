@@ -170,7 +170,7 @@ fn model_list() -> Value {
                 "ContextLength": context,
                 "MaxCompletionTokens": 128000,
                 "SupportedInputModalities": ["text", "image"],
-                "SupportedOutputModalities": ["text"],
+                "SupportedOutputModalities": if *id == "gpt-image-2" { vec!["image"] } else { vec!["text"] },
                 "UserDefined": false
             })
         })
@@ -190,7 +190,8 @@ fn registration() -> Value {
             "ConfigFields": [
                 { "Name": "worker_path", "Type": "string", "Description": "Absolute path to worker/index.mjs next to the installed plugin." },
                 { "Name": "node_path", "Type": "string", "Description": "Node.js 22 or newer executable; defaults to node on PATH." },
-                { "Name": "auth_path", "Type": "string", "Description": "Absolute path to a Codex/ChatGPT authentication JSON file. It is read per request and never refreshed or modified." },
+                { "Name": "auth_path", "Type": "string", "Description": "Absolute path to one Codex/ChatGPT authentication JSON file, read on each request." },
+                { "Name": "auth_paths", "Type": "array", "Description": "Optional absolute authentication file paths; only the first entry is used, with no rotation or failover. Use either auth_path or auth_paths." },
                 { "Name": "request_timeout_secs", "Type": "integer", "Description": "Timeout for response headers and stream inactivity, in seconds (1-86400; default 300)." }
             ]
         },
@@ -273,14 +274,14 @@ fn begin(plan: &Plan, stream_id: Option<&str>) -> Result<Pending, Vec<u8>> {
         return Err(fail("dot_unavailable", "Dot plugin is stopping", Some(503)));
     }
     let config = &state.config;
-    if config.worker_path.is_empty() || config.auth_path.is_empty() {
+    if config.worker_path.is_empty() || config.auth_paths.is_empty() {
         return Err(fail(
             "dot_not_configured",
-            "Dot plugin is not configured: set worker_path and auth_path",
+            "Dot plugin is not configured: set worker_path and auth_path or auth_paths",
             Some(503),
         ));
     }
-    let cred = credential::load(&config.auth_path)
+    let cred = credential::load(&config.auth_paths[0])
         .map_err(|message| fail("dot_auth_unavailable", message, Some(401)))?;
     if state
         .worker
@@ -771,6 +772,14 @@ mod tests {
             json!(["openai", "openai-response", "claude"])
         );
         assert_eq!(caps["model_registrar"], true);
+        let models = model_list();
+        let image = models
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["ID"] == "dot/gpt-image-2")
+            .unwrap();
+        assert_eq!(image["SupportedOutputModalities"], json!(["image"]));
     }
 
     #[test]

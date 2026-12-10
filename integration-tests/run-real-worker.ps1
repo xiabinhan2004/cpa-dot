@@ -39,16 +39,13 @@ try {
 
   [void][System.IO.Directory]::CreateDirectory($root)
   Write-Host "Evidence directory: $root"
-  foreach ($name in @('plugins\windows\amd64', 'oauth', 'fixture', 'profile', 'temp', 'state', 'worker', 'vendored\bridge\lib')) {
+  foreach ($name in @('plugins\windows\amd64', 'oauth', 'fixture', 'profile', 'temp', 'state', 'worker')) {
     [void][System.IO.Directory]::CreateDirectory((Join-Path $root $name))
   }
   Copy-Item -LiteralPath $CpaExe -Destination (Join-Path $root 'cli-proxy-api.exe')
   Copy-Item -LiteralPath $DotDll -Destination (Join-Path $root 'plugins\windows\amd64\dot.dll')
-  foreach ($file in @('index.mjs', 'host-fetch.mjs', 'adapt.mjs', 'dot-client.mjs', 'request.mjs', 'response.mjs', 'session.mjs')) {
+  foreach ($file in @('index.mjs', 'host-fetch.mjs', 'adapt.mjs', 'dot-client.mjs', 'request.mjs', 'response.mjs', 'session.mjs', 'image.mjs')) {
     Copy-Item -LiteralPath (Join-Path $repoRoot "worker\$file") -Destination (Join-Path $root "worker\$file")
-  }
-  foreach ($file in @('aeon-client.mjs', 'auth.mjs', 'constants.mjs', 'store.mjs', 'translator.mjs')) {
-    Copy-Item -LiteralPath (Join-Path $repoRoot "vendored\bridge\lib\$file") -Destination (Join-Path $root "vendored\bridge\lib\$file")
   }
   $authPath = Join-Path $root 'fixture\auth.json'
   Write-Utf8 $authPath '{"access_token":"fixture-real-worker-token","account_id":"fixture-real-account"}'
@@ -161,12 +158,18 @@ plugins:
   if ($stream.Content -notmatch 'response\.output_text\.delta') { throw 'stream did not carry an output delta' }
   if ($stream.Content -notmatch 'response\.completed') { throw 'stream did not complete' }
 
+  $imageBody = @{ model = 'dot/gpt-image-2'; stream = $false; messages = @(@{ role = 'user'; content = 'draw fixture' }) } | ConvertTo-Json -Depth 6
+  $image = Invoke-WebRequest -Uri "http://127.0.0.1:$port/v1/chat/completions" -Method POST -Headers $headers `
+    -ContentType 'application/json' -Body $imageBody -TimeoutSec 40 -UseBasicParsing
+  Write-Utf8 (Join-Path $root 'response-image.txt') $image.Content
+  if ($image.StatusCode -ne 200 -or $image.Content -notmatch 'data:image/png;base64,aGVsbG8=') { throw 'image response was invalid' }
+
   $events = Get-Content $upstreamRecord -ErrorAction SilentlyContinue
-  foreach ($expected in @('"method":"Prewarm"', '"method":"Attach"', '"method":"AddUserMessage"')) {
+  foreach ($expected in @('"method":"Prewarm"', '"method":"Attach"', '"method":"AddUserMessage"', '"method":"Image"')) {
     if (-not ($events | Select-String -SimpleMatch $expected)) { throw "upstream did not receive $expected" }
   }
   $success = $true
-  $reason = 'Real worker served non-streaming and streaming requests through the isolated CPA process.'
+  $reason = 'Real worker served chat, Responses streaming, and image requests through the isolated CPA process.'
 } catch {
   $reason = $_.Exception.Message
   Write-Host "Real-worker integration failure: $reason"

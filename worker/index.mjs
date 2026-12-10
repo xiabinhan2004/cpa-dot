@@ -5,59 +5,15 @@ import { adaptRequest, AdaptError, resolveToolIdentity } from "./adapt.mjs"
 import { createDotClient, DotError } from "./dot-client.mjs"
 import { encodeResponse, createStreamEncoder } from "./response.mjs"
 import { SessionError, SessionStore } from "./session.mjs"
-import {
-  parseChatRequest,
-  parseResponsesRequest,
-  parseAnthropicRequest,
-  executeImageGenerationRequest,
-} from "../vendored/bridge/lib/translator.mjs"
-import { isImageGenerationModel, stripProviderPrefix } from "../vendored/bridge/lib/constants.mjs"
+import { parseRequest } from "./request.mjs"
+import { generateImage, ImageError, parseImageRequest } from "./image.mjs"
 
-const PARSERS = { chat: parseChatRequest, responses: parseResponsesRequest, anthropic: parseAnthropicRequest }
-
-/**
- * Parse through the vendored bridge so every documented request field is honoured,
- * then normalize to the local adaptation input.
- * @param {"chat"|"responses"|"anthropic"} protocol Source API format.
- * @param {object} body Request body whose model already lost its dot/ prefix.
- * @returns {object} Normalized request plus image routing metadata.
- */
-function parseBridgeRequest(protocol, body) {
-  const parsed = PARSERS[protocol](body)
-  if (!parsed || typeof parsed !== "object") throw new TypeError("request: bridge parser returned no result")
-  if (parsed.outputSchemaError) {
-    const error = new AdaptError(parsed.outputSchemaError.param ?? "request", parsed.outputSchemaError.message,
-      parsed.outputSchemaError.code ?? "invalid_request")
+function parseClientRequest(protocol, body) {
+  try {
+    return adaptRequest(parseRequest(protocol, body))
+  } catch (error) {
+    if (error instanceof TypeError) throw new AdaptError("request", error.message)
     throw error
-  }
-  const model = stripProviderPrefix(parsed.model)
-  if (isImageGenerationModel(model)) {
-    return { protocol, model, imageModel: true, parsed }
-  }
-  return {
-    protocol,
-    model,
-    stream: parsed.stream === true,
-    previousResponseId: parsed.previousResponseId ? parsed.previousResponseId : null,
-    run: {
-      model,
-      inputItems: parsed.inputItems,
-      dynamicTools: parsed.dynamicTools ?? [],
-      ...(parsed.effort ? { effort: parsed.effort } : {}),
-      ...(parsed.serviceTier ? { serviceTier: parsed.serviceTier } : {}),
-      ...(parsed.modelContextWindow ? { modelContextWindow: parsed.modelContextWindow } : {}),
-      ...(parsed.baseInstructions ? { baseInstructions: parsed.baseInstructions } : {}),
-      ...(parsed.developerInstructions ? { developerInstructions: parsed.developerInstructions } : {}),
-      ...(parsed.outputSchema ? { outputSchema: parsed.outputSchema } : {}),
-      ...(parsed.reasoningSummary === false ? { reasoningSummary: false } : {}),
-    },
-    toolResults: (parsed.toolResults ?? []).map((result) => ({
-      tool_call_id: result.callId,
-      content: typeof result.content === "string" ? [{ type: "text", text: result.content }] : result.content ?? [],
-      is_error: result.success === false,
-    })),
-    toolMeta: parsed.toolMetaMap ?? new Map(),
-    imageModel: false,
   }
 }
 
@@ -68,7 +24,9 @@ const lateCalls = new Map()
 const LATE_CALL_LIMIT = 1024
 const LATE_CALL_TTL_MS = 30_000
 const ALLOWED_PROTOCOLS = new Set(["chat", "responses", "anthropic"])
-const LIFECYCLE_NOTIFICATIONS = new Set(["turnStarted"])
+const LIFECYCLE_NOTIFICATIONS = new Set([
+  "turnStarted", "itemStarted", "itemCompleted", "itemReasoningSummaryPartAdded", "modelRerouted",
+])
 let nextCall = 0
 
 function send(message) {
@@ -131,7 +89,7 @@ function statusOf(error) {
 
 function messageOf(error) {
   if (error?.name === "AbortError") return "Request cancelled"
-  if (error instanceof AdaptError) return error.message
+  if (error instanceof AdaptError || (error instanceof ImageError && statusOf(error) < 500)) return error.message
   if (error instanceof SessionError) {
     if (error.code === "RESPONSE_NOT_FOUND") return "previous_response_id not found"
     if (error.code === "CALL_NOT_FOUND") return "tool continuation not found"
@@ -337,6 +295,32 @@ function responseResult(id, model, state) {
   return { id, model, text: state.text, reasoning: state.reasoning, toolCalls: state.toolCalls, images: state.images, usage: state.usage }
 }
 
+async function executeImage(message, context, credential, fetchImpl) {
+  const request = parseImageRequest(message.protocol, message.body)
+  const result = await generateImage({ fetchImpl, credential, request, signal: context.controller.signal })
+  const id = responseId()
+  const model = message.model
+  const state = { ...result, text: "", reasoning: "", toolCalls: [] }
+  if (message.stream) {
+    const encoder = createStreamEncoder(message.output, { id, model })
+    const contentType = message.output === "chat" ? "application/json" : "text/event-stream; charset=utf-8"
+    send({ type: "headers", id: context.id, status: 200, headers: { "content-type": [contentType] } })
+    for (const frame of encoder.start()) await emitChunk(context, frame)
+    for (const image of result.images) {
+      for (const frame of encoder.event({ type: "image_completed", ...image })) await emitChunk(context, frame)
+    }
+    encoder.event({ type: "completed", usage: result.usage })
+    for (const frame of encoder.end()) await emitChunk(context, frame)
+  } else {
+    const payload = encodeResponse(message.output, responseResult(id, model, state))
+    send({ type: "headers", id: context.id, status: 200, headers: { "content-type": ["application/json"] } })
+    await emitChunk(context, Buffer.from(payload, "utf8"))
+  }
+  if (context.controller.signal.aborted) throw abortError()
+  context.terminal = true
+  send({ type: "end", id: context.id })
+}
+
 async function deleteResponses(ids, principal, model) {
   for (const id of new Set(ids)) {
     try { sessions.deleteResponse({ responseId: id, principal, model }) } catch { /* Expired mappings are already safe to discard. */ }
@@ -371,28 +355,14 @@ async function execute(message, context) {
       signal: context.controller.signal,
       call: (method, request, options) => hostCall(context, method, request, options),
     })
-    const parsed = parseBridgeRequest(message.protocol, body)
-    model = parsed.model
+    model = message.model
     principal = principalFor(credential)
-    if (parsed.imageModel) {
-      const response = await executeImageGenerationRequest(parsed.parsed, credential, {
-        fetchImpl,
-        signal: context.controller.signal,
-      })
-      const bytes = Buffer.from(await response.arrayBuffer())
-      const headers = {}
-      for (const [name, value] of response.headers) {
-        if (["set-cookie", "authorization", "proxy-authorization"].includes(name.toLowerCase())) continue
-        headers[name] = [value]
-      }
-      send({ type: "headers", id: context.id, status: response.status, headers })
-      if (bytes.length) await emitChunk(context, bytes)
-      if (context.controller.signal.aborted) throw abortError()
-      context.terminal = true
-      send({ type: "end", id: context.id })
+    if (message.model === "gpt-image-2") {
+      await executeImage({ ...message, body }, context, credential, fetchImpl)
       return
     }
-    const adapted = parsed
+    const adapted = parseClientRequest(message.protocol, body)
+    model = adapted.run.model
     const client = createDotClient({
       credential,
       fetchImpl,

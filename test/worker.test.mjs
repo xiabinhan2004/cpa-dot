@@ -99,8 +99,14 @@ class Fixture {
     assert.equal(msg.request.headers.authorization[0], `Bearer ${SECRET}`)
     assert.ok(msg.request.operation_id)
     const rpc = JSON.parse(Buffer.from(msg.request.body, "base64"))
-    const method = rpc.method.slice(RPC.length)
     const streamId = `stream-${++this.counter}`
+    if (msg.request.url.includes("/images/")) {
+      const image = this.options.imageResponse ?? { data: [{ generation_id: "img-1", b64_json: "aGVsbG8=" }], output_format: "webp", usage: { input_tokens: 2, output_tokens: 3 } }
+      this.streams.set(streamId, [JSON.stringify(image)])
+      this.reply(msg, { status_code: 200, headers: { "Content-Type": ["application/json"] }, stream_id: streamId })
+      return
+    }
+    const method = rpc.method.slice(RPC.length)
     let chunks
     let contentType = "application/json"
     if (method === "Prewarm") {
@@ -162,6 +168,62 @@ for (const protocol of ["responses", "chat", "anthropic"]) {
     })
   }
 }
+
+for (const protocol of ["responses", "chat", "anthropic"]) {
+  for (const stream of [false, true]) {
+    test(`${protocol}: image generation ${stream ? "stream" : "JSON"} uses the direct endpoint`, async (t) => {
+      const f = new Fixture()
+      t.after(() => f.stop())
+      await f.wait((m) => m.type === "ready")
+      const body = protocol === "responses" ? { input: "draw a dot" } : { messages: [{ role: "user", content: "draw a dot" }] }
+      f.execute("image", protocol, stream, { model: "gpt-image-2", body: { ...body, output_format: "webp" } })
+      const result = await f.finish("image")
+      assert.equal(result.terminal.type, "end")
+      const request = f.host.find((m) => m.method === "host.http.do_stream")
+      assert.match(request.request.url, /images\/generations$/)
+      assert.deepEqual(JSON.parse(Buffer.from(request.request.body, "base64")), { prompt: "draw a dot", model: "gpt-image-2", n: 1, output_format: "webp" })
+      assert.match(result.body, /aGVsbG8=/)
+      if (protocol === "responses") assert.match(result.body, /image_generation_call/)
+      else assert.match(result.body, /data:image\/webp;base64/)
+      if (stream && protocol === "anthropic") assert.doesNotMatch(result.body, /image_delta/)
+      assert.ok(!f.stderr.includes(SECRET))
+    })
+  }
+}
+
+test("Anthropic's required token limit reaches the Dot transport", async (t) => {
+  const f = new Fixture()
+  t.after(() => f.stop())
+  await f.wait((m) => m.type === "ready")
+  f.execute("anthropic-limit", "anthropic", false, { body: { max_tokens: 128, messages: [{ role: "user", content: "hello" }] } })
+  assert.equal((await f.finish("anthropic-limit")).terminal.type, "end")
+  assert.ok(f.host.some((m) => m.method === "host.http.do_stream"))
+})
+
+test("normal lifecycle notifications and string usage complete through the worker", async (t) => {
+  const f = new Fixture({ frames(thread) {
+    const notify = (name, params) => ({ result: { notification: { [name]: { params } } } })
+    const turn = { threadId: thread, turnId: "turn-1" }
+    return [
+      notify("turnStarted", { threadId: thread, turn: { id: "turn-1" } }),
+      notify("itemStarted", { ...turn, item: { reasoning: { id: "r" } } }),
+      notify("itemReasoningSummaryPartAdded", { ...turn, itemId: "r", summaryIndex: 0 }),
+      notify("itemCompleted", { ...turn, item: { reasoning: { id: "r" } } }),
+      notify("modelRerouted", { ...turn, fromModel: "model-a", toModel: "model-b" }),
+      notify("itemAgentMessageDelta", { ...turn, itemId: "msg-1", delta: "PONG" }),
+      notify("threadTokenUsageUpdated", { ...turn, tokenUsage: { last: { inputTokens: "12", outputTokens: "3", totalTokens: "15" } } }),
+      notify("turnCompleted", { threadId: thread, turn: { id: "turn-1", status: "TURN_STATUS_COMPLETED" } }),
+    ]
+  } })
+  t.after(() => f.stop())
+  await f.wait((m) => m.type === "ready")
+  f.execute("lifecycle", "responses")
+  const result = await f.finish("lifecycle")
+  assert.equal(result.terminal.type, "end")
+  const body = JSON.parse(result.body)
+  assert.equal(body.output[0].content[0].text, "PONG")
+  assert.deepEqual(body.usage, { input_tokens: 12, output_tokens: 3, total_tokens: 15 })
+})
 
 test("missing credentials and missing previous_response_id fail without network", async (t) => {
   const f = new Fixture()

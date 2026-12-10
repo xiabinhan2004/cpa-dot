@@ -226,3 +226,16 @@ test("known partial token counts stay partial and supplied totals remain unchang
   assert.deepEqual(responses.usage, { input_tokens: 3, output_tokens: 5, total_tokens: 8 })
   assert.throws(() => encodeResponse("chat", { id: "r", model: "m", usage: { inputTokens: -1 } }), /Invalid usage/)
 })
+
+test("decimal-string usage counts are accepted without accepting unsafe values", () => {
+  for (const protocol of protocols) {
+    const measured = { inputTokens: "13", outputTokens: "7", totalTokens: "20" }
+    const body = JSON.parse(encodeResponse(protocol, { id: "r", model: "m", usage: measured }))
+    assert.equal(body.usage[protocol === "chat" ? "prompt_tokens" : "input_tokens"], 13)
+    const frames = runStream(protocol, [{ type: "completed", usage: measured }])
+    assert.ok(frames.length)
+    for (const invalid of ["", "-1", "1.5", "1e2", " 1", "9007199254740992", true]) {
+      assert.throws(() => encodeResponse(protocol, { id: "r", model: "m", usage: { inputTokens: invalid } }), /Invalid usage/)
+    }
+  }
+})

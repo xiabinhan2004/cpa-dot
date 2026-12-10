@@ -14,13 +14,7 @@ const payload = [
   'worker/request.mjs',
   'worker/response.mjs',
   'worker/session.mjs',
-  'vendored/bridge/lib/aeon-client.mjs',
-  'vendored/bridge/lib/auth.mjs',
-  'vendored/bridge/lib/constants.mjs',
-  'vendored/bridge/lib/store.mjs',
-  'vendored/bridge/lib/translator.mjs',
-  'vendored/bridge/LICENSE',
-  'vendored/bridge/NOTICE.md',
+  'worker/image.mjs',
 ]
 const platforms = {
   'linux:amd64': ['x86_64-unknown-linux-gnu', 'linux', 'x64', 'libcpa_dot.so', 'dot.so'],
@@ -170,7 +164,6 @@ async function main() {
       if (digest(await readFile(join(stage, file))) !== digest(await readFile(join(extracted, file)))) throw new Error(`Archive content mismatch: ${file}`)
     }
     await rm(join(extracted, 'worker'), { recursive: true })
-    await rm(join(extracted, 'vendored'), { recursive: true })
     const output = command(smoke, [join(extracted, packageLibrary), version], { cwd: scratch })
     if (output) process.stdout.write(output)
     for (const file of payload) await copy(join(stage, file), join(extracted, file))

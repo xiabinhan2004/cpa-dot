@@ -10,12 +10,12 @@ touches a running CPA instance.
 registration, `dot/` routing, IPC framing, chunk acknowledgement and unprefixed-model fallthrough
 without depending on the real worker.
 
-`run-real-worker.ps1` stages the shipped `worker/` and `vendored/bridge/lib/` exactly as the release
-archive lays them out, starts a loopback fixture upstream (`fake-upstream.cjs`), and points the worker
-at it with `DOT_UPSTREAM_OVERRIDE`. It asserts that the image model is registered, that a
+`run-real-worker.ps1` stages the shipped `worker/` exactly as the release archive lays it out,
+starts a loopback fixture upstream (`fake-upstream.cjs`), and points the worker at it with
+`DOT_UPSTREAM_OVERRIDE`. It asserts that the image model is registered, that a
 non-streaming chat completion returns the fixture text, that a streaming Responses request carries
-`response.output_text.delta` and `response.completed`, and that the upstream received `Prewarm`,
-`Attach` and `AddUserMessage`.
+`response.output_text.delta` and `response.completed`, that an image request returns fixture image
+bytes, and that the upstream received `Prewarm`, `Attach`, `AddUserMessage` and the image request.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'integration-tests\run-integration.ps1' `

@@ -293,21 +293,33 @@ test("unsupported server requests and ambiguous turn events fail explicitly", as
 
 const retryable = (message = "Reconnecting... 1/5") => notification("error", { threadId: "thread-1", turnId: "turn-1", willRetry: true, error: { message } })
 
-test("a retryable turn error reattaches and continues the same turn", async () => {
-  const f = makeFixture({ attachFrames: [[text("ok"), retryable()], [text(" again"), completed()]] })
+test("a retryable turn error before output reattaches the same turn", async () => {
+  const f = makeFixture({ attachFrames: [[retryable()], [text("ok"), completed()]] })
   const events = await collect(f.client.run(normalRequest))
   assert.equal(f.calls.filter((call) => call.method === "Attach").length, 2)
   assert.equal(f.calls.filter((call) => call.method === "AddUserMessage").length, 1)
-  assert.equal(events.filter((event) => event.type === "text_delta").map((event) => event.delta).join(""), "ok again")
+  assert.equal(events.filter((event) => event.type === "text_delta").map((event) => event.delta).join(""), "ok")
   assert.equal(events.at(-1).type, "completed")
 })
 
-test("a reattached stream drops completed messages it replays", async () => {
-  const completedMessage = notification("itemCompleted", { threadId: "thread-1", turnId: "turn-1", item: { agentMessage: { id: "item-1", text: "ok" } } })
-  const f = makeFixture({ attachFrames: [[text("ok"), retryable()], [completedMessage, completed()]] })
+test("a retryable turn error after output fails rather than replaying ambiguous deltas", async () => {
+  const f = makeFixture({ attachFrames: [[text("ok"), retryable()], [text("ok"), completed()]] })
+  const seen = []
+  await assert.rejects(async () => { for await (const event of f.client.run(normalRequest)) seen.push(event) }, /replay is ambiguous/)
+  assert.equal(f.calls.filter((call) => call.method === "Attach").length, 1)
+  assert.equal(seen.filter((event) => event.type === "text_delta").map((event) => event.delta).join(""), "ok")
+})
+
+test("an empty EOF reconnects once before output, without resubmitting the turn", async () => {
+  const started = notification("turnStarted", { threadId: "thread-1", turn: { id: "turn-1" } })
+  const f = makeFixture({ attachFrames: [[started], [text("ok"), completed()]] })
   const events = await collect(f.client.run(normalRequest))
-  assert.equal(events.filter((event) => event.type === "text_delta").length, 1)
   assert.equal(events.at(-1).type, "completed")
+  assert.equal(f.calls.filter((call) => call.method === "Attach").length, 2)
+  assert.equal(f.calls.filter((call) => call.method === "AddUserMessage").length, 1)
+  const empty = makeFixture({ attachFrames: [[], []] })
+  await assert.rejects(collect(empty.client.run(normalRequest)), /before turn completion/)
+  assert.equal(empty.calls.filter((call) => call.method === "Attach").length, 2)
 })
 
 test("a non-retryable turn error is terminal", async () => {
