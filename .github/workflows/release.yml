@@ -56,11 +56,26 @@ jobs:
               curl -fsSL --retry 3 "https://nodejs.org/dist/v22.24.0/$node_archive" -o "/tmp/$node_archive"
               printf "%s  %s\n" "$NODE_SHA256" "/tmp/$node_archive" | sha256sum -c -
               tar -xJf "/tmp/$node_archive" -C /usr/local --strip-components=1
+              gzip -c /usr/local/bin/node > /tmp/dot-node.gz
+              export DOT_EMBEDDED_NODE_GZ=/tmp/dot-node.gz DOT_REQUIRE_BUNDLED_NODE=1
               node --test "test/*.test.mjs"
               cargo test --locked --target "$RUST_TARGET"
               cargo build --locked --release --target "$RUST_TARGET"
               node scripts/package.mjs build
             '
+      - name: Test original CPA container and store installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          node_version=v22.24.0
+          archive="node-$node_version-linux-$NODE_ARCH.tar.xz"
+          curl -fsSL --retry 3 "https://nodejs.org/dist/$node_version/$archive" -o "$RUNNER_TEMP/$archive"
+          printf '%s  %s\n' "$NODE_SHA256" "$RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          shopt -s nullglob
+          archives=(dist/dot_*_linux_${ARCH}.zip)
+          test "${#archives[@]}" -eq 1
+          "$RUNNER_TEMP/node-$node_version-linux-$NODE_ARCH/bin/node" integration-tests/run-container.mjs "${archives[0]}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-${{ matrix.arch }}
@@ -79,10 +94,12 @@ jobs:
             runner: macos-15-intel
             target: x86_64-apple-darwin
             node_arch: x64
+            node_sha256: 69056ebc84cffca68420333923a49f5add99040b42d3245d72d55f21b0f09322
           - arch: arm64
             runner: macos-15
             target: aarch64-apple-darwin
             node_arch: arm64
+            node_sha256: f9ae3f7a1f6b2824904a30a5c9bb0b9cd9ef0d8fbc1f1c9545adaa5bc8f071b8
     env:
       TARGET_OS: darwin
       ARCH: ${{ matrix.arch }}
@@ -102,6 +119,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          printf '%s\n' '${{ matrix.node_sha256 }}  node.tar.xz' > "$RUNNER_TEMP/node.sha256"
+          curl -fsSL --retry 3 'https://nodejs.org/dist/v22.24.0/node-v22.24.0-darwin-${{ matrix.node_arch }}.tar.xz' -o "$RUNNER_TEMP/node.tar.xz"
+          (cd "$RUNNER_TEMP" && shasum -a 256 -c node.sha256)
+          tar -xJf "$RUNNER_TEMP/node.tar.xz" -C "$RUNNER_TEMP" "node-v22.24.0-darwin-${{ matrix.node_arch }}/bin/node"
+          gzip -c "$RUNNER_TEMP/node-v22.24.0-darwin-${{ matrix.node_arch }}/bin/node" > "$RUNNER_TEMP/dot-node.gz"
+          export DOT_EMBEDDED_NODE_GZ="$RUNNER_TEMP/dot-node.gz" DOT_REQUIRE_BUNDLED_NODE=1
           node --test "test/*.test.mjs"
           cargo test --locked --target "$RUST_TARGET"
           cargo build --locked --release --target "$RUST_TARGET"
@@ -151,6 +174,22 @@ jobs:
           $nodeDir = Split-Path -Parent (Get-Command node -ErrorAction Stop).Source
           $nodeDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           Write-Host "node: $nodeDir"
+      - name: Bundle Node runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $node = Join-Path $env:RUNNER_TEMP 'dot-node.exe'
+          Invoke-WebRequest -Uri 'https://nodejs.org/dist/v22.24.0/win-x64/node.exe' -OutFile $node
+          if ((Get-FileHash -Algorithm SHA256 $node).Hash.ToLowerInvariant() -ne 'f691be7921d1e32d13307f3ed4ef16958d2ea36b69586c5a51043cbd220ca825') { throw 'Node checksum mismatch' }
+          $bundle = Join-Path $env:RUNNER_TEMP 'dot-node.gz'
+          $inputFile = [System.IO.File]::OpenRead($node)
+          $outputFile = [System.IO.File]::Create($bundle)
+          try {
+            $gzip = [System.IO.Compression.GZipStream]::new($outputFile, [System.IO.Compression.CompressionLevel]::Fastest)
+            try { $inputFile.CopyTo($gzip) } finally { $gzip.Dispose() }
+          } finally { $inputFile.Dispose(); $outputFile.Dispose() }
+          "DOT_EMBEDDED_NODE_GZ=$bundle" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "DOT_REQUIRE_BUNDLED_NODE=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Run Node tests
         shell: pwsh
         run: |
@@ -217,6 +256,12 @@ jobs:
             set -eu
             export PATH="$HOME/.cargo/bin:$PATH"
             test "$(uname -m)" = amd64
+            gzip -c "$(command -v node)" > /tmp/dot-node.gz
+            node_license="$(pkg info -l node22 | awk '/\/LICENSE$/ {print $1; exit}')"
+            test -s "$node_license"
+            node --version
+            export DOT_NODE_LICENSE_PATH="$node_license"
+            export DOT_EMBEDDED_NODE_GZ=/tmp/dot-node.gz DOT_REQUIRE_BUNDLED_NODE=1
             node --test "test/*.test.mjs"
             cargo test --locked --target "$RUST_TARGET"
             cargo build --locked --release --target "$RUST_TARGET"

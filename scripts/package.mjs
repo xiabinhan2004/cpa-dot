@@ -133,19 +133,24 @@ async function main() {
   const stage = join(scratch, 'stage')
   const extracted = join(scratch, 'extracted')
   const smoke = join(scratch, process.platform === 'win32' ? 'smoke.exe' : 'smoke')
+  const embeddedSmoke = join(scratch, process.platform === 'win32' ? 'embedded-smoke.exe' : 'embedded-smoke')
   const archiveName = `dot_${version}_${process.env.TARGET_OS}_${process.env.ARCH}.zip`
   const archive = join(scratch, archiveName)
-  const files = [packageLibrary, 'INSTALL.txt', 'LICENSE', ...payload]
+  const files = [packageLibrary, 'INSTALL.txt', 'LICENSE', 'NODE-LICENSE.txt', ...payload]
   try {
     await mkdir(stage)
     await copy(library, join(stage, packageLibrary))
     await copy(join(root, 'scripts', 'INSTALL.txt'), join(stage, 'INSTALL.txt'))
     await copy(join(root, 'LICENSE'), join(stage, 'LICENSE'))
+    await copy(process.env.DOT_NODE_LICENSE_PATH || join(root, 'NODE-LICENSE.txt'), join(stage, 'NODE-LICENSE.txt'))
     for (const file of payload) await copy(join(root, file), join(stage, file))
     if (process.platform === 'win32') {
-      command(resolveWindowsTool('cl.exe'), ['/nologo', '/std:c11', '/W4', '/WX', '/O2', `/Fe:${smoke}`, `/Fo:${join(scratch, 'smoke.obj')}`, join(root, 'scripts', 'smoke.c')])
+      const compiler = resolveWindowsTool('cl.exe')
+      command(compiler, ['/nologo', '/std:c11', '/W4', '/WX', '/O2', `/Fe:${smoke}`, `/Fo:${join(scratch, 'smoke.obj')}`, join(root, 'scripts', 'smoke.c')])
+      command(compiler, ['/nologo', '/std:c11', '/W4', '/WX', '/O2', `/Fe:${embeddedSmoke}`, `/Fo:${join(scratch, 'embedded-smoke.obj')}`, join(root, 'scripts', 'embedded-smoke.c')])
     } else {
       command('cc', ['-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', join(root, 'scripts', 'smoke.c'), ...(process.platform === 'linux' ? ['-ldl'] : []), '-o', smoke])
+      command('cc', ['-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', join(root, 'scripts', 'embedded-smoke.c'), ...(process.platform === 'linux' ? ['-ldl'] : []), '-o', embeddedSmoke])
     }
     if (process.platform === 'win32') {
       // GitHub's windows runners ship PowerShell 7 as pwsh; a plain Windows install only has
@@ -166,6 +171,8 @@ async function main() {
     await rm(join(extracted, 'worker'), { recursive: true })
     const output = command(smoke, [join(extracted, packageLibrary), version], { cwd: scratch })
     if (output) process.stdout.write(output)
+    const embeddedOutput = command(embeddedSmoke, [join(extracted, packageLibrary)], { cwd: scratch, env: { ...process.env, PATH: '', TMPDIR: scratch, TEMP: scratch, TMP: scratch }, timeout: 30000 })
+    if (embeddedOutput) process.stdout.write(embeddedOutput)
     for (const file of payload) await copy(join(stage, file), join(extracted, file))
     await workerSmoke(join(extracted, 'worker', 'index.mjs'))
     const dist = join(root, 'dist')

@@ -92,6 +92,8 @@ async function verifyManagement() {
   const page = await request('/v0/resource/plugins/dot/settings', undefined, {token: ''});
   assert(page.status === 200 && page.contentType.includes('text/html'), 'unauthenticated static settings page unavailable');
   assert(page.body.includes('Dot 账号设置') && !page.body.includes('fake-dot-access-token-integration'), 'settings page is not static');
+  const licenses = await request('/v0/resource/plugins/dot/licenses', undefined, {token: ''});
+  assert(licenses.status === 200 && licenses.contentType.includes('text/plain') && licenses.body.includes('CPA Dot license') && licenses.body.includes('Bundled Node.js license'), 'installed license resource unavailable');
   const locked = await request('/v0/management/plugins/dot/accounts', undefined, {token: ''});
   assert(locked.status === 401 || locked.status === 403, `account API did not require a management key: ${locked.status}`);
   const plugins = await managementRequest('/v0/management/plugins');

@@ -77,10 +77,10 @@ struct RawConfig {
 impl RawConfig {
     fn into_config(self) -> Result<Config, String> {
         let worker_path = self.worker_path.trim().to_owned();
-        if worker_path.is_empty() || !Path::new(&worker_path).is_absolute() {
+        if !worker_path.is_empty() && !Path::new(&worker_path).is_absolute() {
             return Err("worker_path must be an absolute path to the Dot worker entry file".into());
         }
-        if !Path::new(&worker_path).is_file() {
+        if !worker_path.is_empty() && !Path::new(&worker_path).is_file() {
             return Err("worker_path does not name an existing file".into());
         }
         let auth_paths = match (self.auth_path, self.auth_paths) {
@@ -277,8 +277,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_worker_and_unknown_nesting() {
-        assert!(parse(b"auth_path: \"/tmp/a.json\"\n".as_slice()).is_err());
+    fn accepts_account_only_and_rejects_unknown_nesting() {
+        let auth = std::env::current_exe()
+            .unwrap()
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let config = parse(format!("auth_path: '{auth}'\n").as_bytes()).unwrap();
+        assert_eq!(config.auth_path, auth);
+        assert!(config.worker_path.is_empty());
         assert!(parse(b"dot:\n  worker_path: \"/tmp/w.js\"\n".as_slice()).is_err());
         assert!(parse(b"worker_path: \"relative.js\"\n".as_slice()).is_err());
         assert!(parse(b"just a scalar".as_slice()).is_err());

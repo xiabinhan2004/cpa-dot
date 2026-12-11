@@ -12,7 +12,7 @@
 <body>
 <main>
 <h1>Dot 账号设置</h1>
-<p>选择 CPA 中已有的 Codex/ChatGPT 认证文件。Dot 只使用当前选中的一个文件，不会轮换或刷新账号。</p>
+<p>选择 CPA 中已有的 Codex/ChatGPT 认证文件。Dot 只使用当前选中的一个文件，不会轮换或刷新账号。<a href="/v0/resource/plugins/dot/licenses" target="_blank" rel="noopener noreferrer">许可与第三方声明</a></p>
 <div class="card">
 <label for="key">管理密钥</label>
 <input id="key" type="password" autocomplete="off" placeholder="用于读取账号和保存设置">
@@ -24,12 +24,6 @@
 <label for="account">Codex/ChatGPT 认证账号</label>
 <select id="account" disabled><option value="">请先读取账号</option></select>
 <div id="accountHint" class="muted"></div>
-<div class="row">
-<div><label for="worker">Worker 路径</label><input id="worker" type="text" autocomplete="off"></div>
-<div><label for="node">Node 路径</label><input id="node" type="text" autocomplete="off" value="node"></div>
-</div>
-<label for="timeout">请求超时（秒）</label>
-<input id="timeout" type="number" min="1" max="86400" step="1" value="300">
 <button id="save" type="button" disabled>校验并保存</button>
 <button id="reload" class="secondary" type="button" disabled>重新读取</button>
 <div id="status" class="status" role="status">尚未读取。</div>
@@ -43,9 +37,6 @@
   const clear = document.querySelector('#clear');
   const account = document.querySelector('#account');
   const accountHint = document.querySelector('#accountHint');
-  const worker = document.querySelector('#worker');
-  const node = document.querySelector('#node');
-  const timeout = document.querySelector('#timeout');
   const save = document.querySelector('#save');
   const reload = document.querySelector('#reload');
   const status = document.querySelector('#status');
@@ -95,9 +86,6 @@
       const [list, runtime] = await Promise.all([api('/v0/management/plugins/dot/accounts'), api('/v0/management/plugins/dot/runtime')]);
       accounts = Array.isArray(list.accounts) ? list.accounts : [];
       current = runtime;
-      worker.value = runtime.worker_path || '';
-      node.value = runtime.node_path || 'node';
-      timeout.value = String(runtime.request_timeout_secs || 300);
       renderAccounts();
       save.disabled = false; reload.disabled = false;
       setStatus(`已读取 ${accounts.length} 个 Codex 账号。保存后 CPA 会异步重载 Dot 配置。`, 'ok');
@@ -108,15 +96,15 @@
   }
   async function saveConfig() {
     const authPath = account.value;
-    const timeoutValue = Number(timeout.value);
-    if (!accounts.some(item => item.selectable && item.path === authPath) || !Number.isInteger(timeoutValue) || timeoutValue < 1 || timeoutValue > 86400) {
-      setStatus('请选择账号，并填写 1 到 86400 秒的整数超时。', 'error'); return;
+    if (!accounts.some(item => item.selectable && item.path === authPath)) {
+      setStatus('请选择可用的账号。', 'error'); return;
     }
     save.disabled = true;
     try {
-      const settings = {worker_path: worker.value.trim(), node_path: node.value.trim() || 'node', auth_path: authPath, request_timeout_secs: timeoutValue};
+      const bundled = current?.bundled_node_available === true;
+      const settings = {auth_path: authPath, worker_path: bundled ? '' : current?.worker_path || '', node_path: bundled ? 'node' : current?.node_path || 'node', request_timeout_secs: current?.request_timeout_secs || 300};
       await api('/v0/management/plugins/dot/validate', {method:'POST', body: JSON.stringify(settings)});
-      await api('/v0/management/plugins/dot/config', {method:'PATCH', body: JSON.stringify({...settings, auth_paths: null, auth_index: null})});
+      await api('/v0/management/plugins/dot/config', {method:'PATCH', body: JSON.stringify({auth_path: authPath, auth_paths: null, auth_index: null, ...(bundled ? {worker_path:null, node_path:null} : {})})});
       accountHint.textContent = `已保存：${authPath}`;
       setStatus('配置已写入 CPA，正在等待后台重载。');
       let applied = false;

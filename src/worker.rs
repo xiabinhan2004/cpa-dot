@@ -1,4 +1,4 @@
-use crate::host;
+use crate::{embedded::Launch, host};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -67,6 +67,7 @@ fn resource_cleanup(operation: bool, resource: &str, callback: &Value) -> (&'sta
 }
 
 pub struct Worker {
+    _launch: Launch,
     stdin: Mutex<ChildStdin>,
     child: Mutex<Child>,
     requests: Mutex<HashMap<String, RequestState>>,
@@ -89,17 +90,26 @@ impl Drop for Lease {
 }
 
 impl Worker {
-    pub fn start(node: &str, path: &str) -> Result<Arc<Self>, &'static str> {
-        let mut child = Command::new(node)
-            .arg(path)
+    pub fn start(launch: Launch) -> Result<Arc<Self>, &'static str> {
+        let mut child = Command::new(&launch.node)
+            .arg(&launch.worker)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| "failed to start Node worker")?;
-        let stdin = child.stdin.take().ok_or("worker stdin is unavailable")?;
-        let stdout = child.stdout.take().ok_or("worker stdout is unavailable")?;
+            .map_err(|_| {
+                "failed to start Dot worker; verify the temporary directory is executable"
+            })?;
+        let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
+            (Some(stdin), Some(stdout)) => (stdin, stdout),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("worker pipes are unavailable");
+            }
+        };
         let worker = Arc::new(Self {
+            _launch: launch,
             stdin: Mutex::new(stdin),
             child: Mutex::new(child),
             requests: Mutex::new(HashMap::new()),
@@ -576,7 +586,12 @@ mod tests {
                 "});",
                 "setTimeout(() => process.exit(1), 25000);",
             );
-            Self(Worker::start("node", script).expect("start fixture worker"))
+            let config = crate::config::Config {
+                worker_path: script.into(),
+                ..crate::config::Config::default()
+            };
+            let launch = crate::embedded::prepare(&config).expect("prepare fixture worker");
+            Self(Worker::start(launch).expect("start fixture worker"))
         }
     }
 

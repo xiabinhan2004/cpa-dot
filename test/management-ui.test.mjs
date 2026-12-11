@@ -31,8 +31,8 @@ class Option {
   }
 }
 
-function makeFixture() {
-  const ids = ['key', 'load', 'clear', 'account', 'accountHint', 'worker', 'node', 'timeout', 'save', 'reload', 'status']
+function makeFixture({ existingRuntime = false } = {}) {
+  const ids = ['key', 'load', 'clear', 'account', 'accountHint', 'save', 'reload', 'status']
   const elements = Object.fromEntries(ids.map(id => [id, new Element(id)]))
   const calls = []
   const accounts = [
@@ -40,7 +40,7 @@ function makeFixture() {
     { name: 'second.json', path: '/auth/second.json', status: 'active', selectable: true },
     { name: 'disabled.json', path: '/auth/disabled.json', status: 'disabled', selectable: false },
   ]
-  let runtime = { accepting: true, worker_path: '/worker/index.mjs', node_path: 'node', auth_path: '/auth/first.json', request_timeout_secs: 300 }
+  let runtime = { accepting: true, bundled_node_available: true, worker_path: existingRuntime ? '/old/worker.mjs' : '', node_path: existingRuntime ? '/old/node' : 'node', auth_path: '/auth/first.json', request_timeout_secs: 300 }
   let validated = null
   let failAccounts = false
   let reloadDelay = 0
@@ -66,8 +66,11 @@ function makeFixture() {
       assert.equal(options.method, 'PATCH')
       assert.equal(body.auth_paths, null)
       assert.equal(body.auth_index, null)
-      assert.deepEqual(Object.fromEntries(Object.keys(validated).map(key => [key, body[key]])), validated)
-      if (!suppressReload) runtime = { ...runtime, ...validated }
+      assert.deepEqual(Object.keys(body).sort(), ['auth_index', 'auth_path', 'auth_paths', 'node_path', 'worker_path'])
+      assert.equal(body.auth_path, validated.auth_path)
+      assert.equal(body.node_path, null)
+      assert.equal(body.worker_path, null)
+      if (!suppressReload) runtime = { ...runtime, auth_path: body.auth_path, worker_path: '', node_path: 'node' }
       reloadDelay = 1
       return json({ status: 'ok' })
     }
@@ -93,12 +96,21 @@ test('loads account metadata, validates and saves the selected account, then con
   assert.equal(elements.account.options[3].disabled, true)
   assert.match(elements.account.options[1].text, /<img src=x>/)
   elements.account.value = '/auth/second.json'
-  elements.timeout.value = '42'
   await elements.save.click()
   assert.match(elements.status.textContent, /配置已保存并加载/)
   assert.deepEqual(calls.map(call => call.url.split('/').pop()), ['accounts', 'runtime', 'validate', 'config', 'runtime', 'runtime'])
   await elements.clear.click()
   assert.equal(elements.key.value, '')
+})
+
+test('account save migrates a legacy external runtime to the bundled runtime', async () => {
+  const { elements, calls } = makeFixture({ existingRuntime: true })
+  await elements.load.click()
+  await elements.save.click()
+  const validated = JSON.parse(calls.find(call => call.url.endsWith('/validate')).body)
+  assert.equal(validated.worker_path, '')
+  assert.equal(validated.node_path, 'node')
+  assert.match(elements.status.textContent, /配置已保存并加载/)
 })
 
 test('reports matching runtime without claiming that an unchanged configuration reloaded', async () => {
@@ -111,17 +123,13 @@ test('reports matching runtime without claiming that an unchanged configuration 
   assert.doesNotMatch(fixture.elements.status.textContent, /配置已保存并加载/)
 })
 
-test('requires a selectable account and valid timeout before making a save request', async () => {
+test('requires a selectable account before making a save request', async () => {
   const { elements, calls } = makeFixture()
   await elements.load.click()
   elements.account.value = '/auth/disabled.json'
   await elements.save.click()
   assert.equal(calls.length, 2)
-  assert.match(elements.status.textContent, /请选择账号/)
-  elements.account.value = '/auth/second.json'
-  elements.timeout.value = '0'
-  await elements.save.click()
-  assert.equal(calls.length, 2)
+  assert.match(elements.status.textContent, /请选择可用的账号/)
 })
 
 test('reports when the saved configuration is not observed as loaded', async () => {

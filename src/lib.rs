@@ -2,6 +2,7 @@
 
 mod config;
 mod credential;
+mod embedded;
 mod host;
 mod management;
 mod worker;
@@ -189,8 +190,8 @@ fn registration() -> Value {
             "GitHubRepository": "https://github.com/xiabinhan2004/cpa-dot",
             "Logo": "",
             "ConfigFields": [
-                { "Name": "worker_path", "Type": "string", "Description": "Absolute path to worker/index.mjs next to the installed plugin." },
-                { "Name": "node_path", "Type": "string", "Description": "Node.js 22 or newer executable; defaults to node on PATH." },
+                { "Name": "worker_path", "Type": "string", "Description": "Optional absolute path to an external worker; defaults to the bundled worker." },
+                { "Name": "node_path", "Type": "string", "Description": "Optional Node.js 22 or newer executable; defaults to the bundled runtime when using the bundled worker." },
                 { "Name": "auth_path", "Type": "string", "Description": "Absolute path to the selected Codex/ChatGPT authentication JSON file, read on each request." },
                 { "Name": "auth_paths", "Type": "array", "Description": "Optional candidate authentication paths. Use instead of auth_path and set auth_index if there is more than one." },
                 { "Name": "auth_index", "Type": "integer", "Description": "Zero-based index of the selected file in auth_paths; required when multiple files are configured." },
@@ -277,10 +278,10 @@ fn begin(plan: &Plan, stream_id: Option<&str>) -> Result<Pending, Vec<u8>> {
         return Err(fail("dot_unavailable", "Dot plugin is stopping", Some(503)));
     }
     let config = &state.config;
-    if config.worker_path.is_empty() || config.auth_path.is_empty() {
+    if config.auth_path.is_empty() {
         return Err(fail(
             "dot_not_configured",
-            "Dot plugin is not configured: set worker_path and auth_path, or auth_paths with auth_index",
+            "Dot plugin is not configured: select a Codex authentication account",
             Some(503),
         ));
     }
@@ -297,7 +298,9 @@ fn begin(plan: &Plan, stream_id: Option<&str>) -> Result<Pending, Vec<u8>> {
     }
     if state.worker.is_none() {
         let config = &state.config;
-        let worker = Worker::start(&config.node_path, &config.worker_path)
+        let launch = embedded::prepare(config)
+            .map_err(|message| fail("dot_worker_unavailable", message, Some(502)))?;
+        let worker = Worker::start(launch)
             .map_err(|message| fail("dot_worker_unavailable", message, Some(502)))?;
         state.worker = Some(worker);
     }

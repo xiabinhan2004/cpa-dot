@@ -1,10 +1,13 @@
-use crate::{config, credential, host, ok};
+use crate::{config, credential, embedded, host, ok};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
 
 const PAGE: &str = include_str!("management.html");
+const PROJECT_LICENSE: &str = include_str!("../LICENSE");
+const NODE_LICENSE: &str = include_str!(env!("DOT_NODE_LICENSE_FILE"));
+const LICENSE_PATH: &str = "/v0/resource/plugins/dot/licenses";
 const ACCOUNTS_PATH: &str = "/v0/management/plugins/dot/accounts";
 const VALIDATE_PATH: &str = "/v0/management/plugins/dot/validate";
 const RUNTIME_PATH: &str = "/v0/management/plugins/dot/runtime";
@@ -23,15 +26,25 @@ struct Request {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    #[serde(default)]
     worker_path: String,
+    #[serde(default)]
     node_path: String,
     auth_path: String,
+    #[serde(default = "default_timeout")]
     request_timeout_secs: u64,
+}
+
+fn default_timeout() -> u64 {
+    300
 }
 
 pub fn registration() -> Value {
     json!({
-        "resources": [{"Path":"/settings", "Menu":"Dot 账号设置", "Description":"选择 Codex 账号并配置 Dot"}],
+        "resources": [
+            {"Path":"/settings", "Menu":"Dot 账号设置", "Description":"选择 Codex 账号并配置 Dot"},
+            {"Path":"/licenses"}
+        ],
         "routes": [
             {"Method":"GET", "Path":"/plugins/dot/accounts"},
             {"Method":"POST", "Path":"/plugins/dot/validate"},
@@ -141,6 +154,15 @@ pub fn handle(raw: &[u8], current: &config::Config, accepting: bool) -> Vec<u8> 
     };
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", PAGE_PATH) => response(200, "text/html; charset=utf-8", PAGE.as_bytes(), true),
+        ("GET", LICENSE_PATH) => response(
+            200,
+            "text/plain; charset=utf-8",
+            format!(
+                "CPA Dot license\n\n{PROJECT_LICENSE}\n\nBundled Node.js license\n\n{NODE_LICENSE}"
+            )
+            .as_bytes(),
+            false,
+        ),
         ("GET", ACCOUNTS_PATH) => match list_accounts() {
             Ok(files) => json_response(200, json!({"accounts": files})),
             Err(_) => bad(502, "Unable to load host accounts"),
@@ -149,6 +171,7 @@ pub fn handle(raw: &[u8], current: &config::Config, accepting: bool) -> Vec<u8> 
             200,
             json!({
                 "accepting": accepting,
+                "bundled_node_available": embedded::bundled_node_available(),
                 "worker_path": current.worker_path,
                 "node_path": current.node_path,
                 "auth_path": current.auth_path,
@@ -252,6 +275,19 @@ mod tests {
             .decode(reply["result"]["Body"].as_str().unwrap())
             .unwrap();
         assert_eq!(body, PAGE.as_bytes());
+        let licenses: Value = serde_json::from_slice(&handle(
+            &request("GET", LICENSE_PATH),
+            &config::Config::default(),
+            false,
+        ))
+        .unwrap();
+        assert_eq!(licenses["result"]["StatusCode"], 200);
+        let body = STANDARD
+            .decode(licenses["result"]["Body"].as_str().unwrap())
+            .unwrap();
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains(PROJECT_LICENSE));
+        assert!(text.contains(NODE_LICENSE));
         let reply: Value = serde_json::from_slice(&handle(
             &request("POST", PAGE_PATH),
             &config::Config::default(),

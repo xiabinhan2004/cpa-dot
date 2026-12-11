@@ -3,6 +3,8 @@ param(
   [string]$CpaExe = 'F:\code\CPA-manager\cli-proxy-api.exe',
   [string]$DotDll = '',
   [string]$NodeExe = '',
+  [switch]$BundledRuntime,
+  [switch]$MigrateLegacyRuntime,
   [ValidateRange(5, 180)][int]$TimeoutSeconds = 60
 )
 
@@ -39,13 +41,16 @@ try {
 
   [void][System.IO.Directory]::CreateDirectory($root)
   Write-Host "Evidence directory: $root"
-  foreach ($name in @('plugins\windows\amd64', 'oauth', 'fixture', 'profile', 'temp', 'state', 'worker')) {
+  foreach ($name in @('plugins\windows\amd64', 'oauth', 'fixture', 'profile', 'temp', 'state')) {
     [void][System.IO.Directory]::CreateDirectory((Join-Path $root $name))
   }
   Copy-Item -LiteralPath $CpaExe -Destination (Join-Path $root 'cli-proxy-api.exe')
   Copy-Item -LiteralPath $DotDll -Destination (Join-Path $root 'plugins\windows\amd64\dot.dll')
-  foreach ($file in @('index.mjs', 'host-fetch.mjs', 'adapt.mjs', 'dot-client.mjs', 'request.mjs', 'response.mjs', 'session.mjs', 'image.mjs')) {
-    Copy-Item -LiteralPath (Join-Path $repoRoot "worker\$file") -Destination (Join-Path $root "worker\$file")
+  if (-not $BundledRuntime -or $MigrateLegacyRuntime) {
+    [void][System.IO.Directory]::CreateDirectory((Join-Path $root 'worker'))
+    foreach ($file in @('index.mjs', 'host-fetch.mjs', 'adapt.mjs', 'dot-client.mjs', 'request.mjs', 'response.mjs', 'session.mjs', 'image.mjs')) {
+      Copy-Item -LiteralPath (Join-Path $repoRoot "worker\$file") -Destination (Join-Path $root "worker\$file")
+    }
   }
   $authPath = Join-Path $root 'oauth\auth.json'
   $otherAuthPath = Join-Path $root 'oauth\other-auth.json'
@@ -72,6 +77,10 @@ try {
   $configPath = Join-Path $root 'config.yaml'
   $cpaLog = Join-Path $root 'cpa-stdio.log'
   $forward = { param($p) $p.Replace('\', '/') }
+  $runtimeConfig = if ($BundledRuntime -and -not $MigrateLegacyRuntime) { '' } else { @"
+      worker_path: "$(& $forward (Join-Path $root 'worker/index.mjs'))"
+      node_path: "$(& $forward $NodeExe)"
+"@ }
   $cfg = @"
 config-version: 8
 server:
@@ -106,8 +115,7 @@ plugins:
     dot:
       enabled: true
       priority: 1
-      worker_path: "$(& $forward (Join-Path $root 'worker/index.mjs'))"
-      node_path: "$(& $forward $NodeExe)"
+$runtimeConfig
       auth_paths:
         - "$(& $forward $otherAuthPath)"
         - "$(& $forward $authPath)"
@@ -119,11 +127,14 @@ plugins:
   # DOT_UPSTREAM_OVERRIDE lets the worker reach the loopback fixture while keeping the
   # production host allowlist; production never sets it.
   $env:DOT_UPSTREAM_OVERRIDE = "127.0.0.1:$upstreamPort"
+  $savedPath = $env:PATH
+  if ($BundledRuntime -and -not $MigrateLegacyRuntime) { $env:PATH = (Join-Path $env:SystemRoot 'System32') }
   try {
     $cpaProc = Start-Process -FilePath (Join-Path $root 'cli-proxy-api.exe') -ArgumentList @('-config', $configPath, '-local-model') `
       -WorkingDirectory (Join-Path $root 'state') -PassThru -NoNewWindow `
       -RedirectStandardOutput $cpaLog -RedirectStandardError (Join-Path $root 'cpa-stderr.log')
   } finally {
+    $env:PATH = $savedPath
     Remove-Item Env:\DOT_UPSTREAM_OVERRIDE -ErrorAction SilentlyContinue
   }
   Write-Host "Started isolated CPA pid=$($cpaProc.Id) port=$port upstream=$upstreamPort"
@@ -183,11 +194,17 @@ plugins:
   $accounts = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v0/management/plugins/dot/accounts" -Headers $managementHeaders -TimeoutSec 20
   $other = @($accounts.accounts | Where-Object { $_.name -eq 'other-auth.json' -and $_.selectable })
   if ($other.Count -ne 1) { throw 'Secondary fixture account is not available in the management list' }
-  $settings = @{ worker_path = (& $forward (Join-Path $root 'worker/index.mjs')); node_path = (& $forward $NodeExe); auth_path = $other[0].path; request_timeout_secs = 30 }
+  $runtimeBefore = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v0/management/plugins/dot/runtime" -Headers $managementHeaders -TimeoutSec 20
+  if ($BundledRuntime -and -not $runtimeBefore.bundled_node_available) { throw 'Release DLL does not contain Node' }
+  if ($MigrateLegacyRuntime -and -not $runtimeBefore.worker_path) { throw 'Legacy worker path was not loaded before migration' }
+  $workerPath = if ($BundledRuntime) { '' } else { $runtimeBefore.worker_path }
+  $nodePath = if ($BundledRuntime) { 'node' } else { $runtimeBefore.node_path }
+  $settings = @{ worker_path = $workerPath; node_path = $nodePath; auth_path = $other[0].path; request_timeout_secs = 30 }
   $validation = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v0/management/plugins/dot/validate" -Method POST -Headers $managementHeaders `
     -ContentType 'application/json' -Body ($settings | ConvertTo-Json -Compress) -TimeoutSec 20
   if (-not $validation.valid) { throw 'Secondary fixture account validation failed' }
-  $patch = @{ worker_path = $settings.worker_path; node_path = $settings.node_path; auth_path = $settings.auth_path; request_timeout_secs = 30; auth_paths = $null; auth_index = $null }
+  $patch = @{ auth_path = $settings.auth_path; auth_paths = $null; auth_index = $null }
+  if ($BundledRuntime) { $patch.worker_path = $null; $patch.node_path = $null }
   $saved = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v0/management/plugins/dot/config" -Method PATCH -Headers $managementHeaders `
     -ContentType 'application/json' -Body ($patch | ConvertTo-Json -Compress) -TimeoutSec 20
   if ($saved.status -ne 'ok') { throw 'Secondary fixture account save failed' }
@@ -201,6 +218,10 @@ plugins:
     Start-Sleep -Milliseconds 250
   }
   if (-not $reloaded) { throw 'Secondary fixture account did not become active' }
+  if ($BundledRuntime) {
+    $persisted = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v0/management/plugins/dot/config" -Headers $managementHeaders -TimeoutSec 20
+    if ($persisted.worker_path -or $persisted.node_path) { throw 'Legacy runtime paths remain after account save' }
+  }
   $afterCount = $events.Count
   $after = Invoke-WebRequest -Uri "http://127.0.0.1:$port/v1/chat/completions" -Method POST -Headers $headers `
     -ContentType 'application/json' -Body $chatBody -TimeoutSec 40 -UseBasicParsing

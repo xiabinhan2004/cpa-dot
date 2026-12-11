@@ -25,7 +25,9 @@ Unprefixed model names are not handled by this plugin; CPA keeps resolving them 
 
 - CLIProxyAPI 8.0.16 (`a2976eb8`) on Windows, Linux, macOS, or FreeBSD for the platform the library
   was built for.
-- Node.js 22 or newer, installed separately. The release archive does not bundle Node.
+- A writable, executable temporary directory. Release libraries bundle Node.js and the worker scripts;
+  the official Debian-based Linux container does not need Node.js or an internet connection to start
+  them. FreeBSD's bundled Node depends on system libraries from the FreeBSD `node22` package.
 - One or more Codex/ChatGPT authentication JSON files that contain `access_token` and, when
   available, `account_id`/`id_token`. Both the flat layout and the `tokens`-wrapped layout are read.
   Files are opened on every request, never refreshed, and never modified.
@@ -34,14 +36,36 @@ Unprefixed model names are not handled by this plugin; CPA keeps resolving them 
 
 ## Install
 
-1. Put the platform library in the plugin directory CPA scans, for example
-   `plugins/windows/amd64/dot-v0.1.5.dll`. CPA derives the plugin ID from the file name, so a file
-   named `dot-v<version>.<ext>` registers as plugin `dot`, while `cpa_dot.dll` would register as
-   `cpa_dot`. Only `<plugins.dir>/<goos>/<goarch>/` and `<plugins.dir>/` are scanned, and a relative
-   `plugins.dir` is resolved against the CPA working directory.
-2. Extract the `worker/` directory from the archive somewhere stable. The CPA plugin store installs
-   only the root library, so this step is manual.
-3. Enable plugins and configure the plugin in the CPA configuration:
+1. Enable CPA's global `plugins.enabled` setting and add the Dot store source shown below. Install Dot
+   through CPA's plugin store, or put the platform library in the directory CPA scans, for example
+   `plugins/windows/amd64/dot-v0.1.6.dll`. CPA derives the plugin ID from the filename;
+   `dot-v<version>.<ext>` registers as `dot`. A relative `plugins.dir` is resolved against CPA's working
+   directory. The built-in official catalogue does not currently include Dot.
+2. Open **Dot 账号设置** from CPA's plugin list, enter the management key, read the account list and
+   save a file-backed Codex account. No worker or Node paths are required in an official release.
+3. Send a request using a `dot/` model to verify that the selected account can use it upstream.
+
+```yaml
+plugins:
+  enabled: true
+  dir: "plugins"
+  store-sources:
+    - "https://raw.githubusercontent.com/xiabinhan2004/cpa-dot/main/registry.json"
+```
+
+Merge these fields into CPA's existing configuration rather than duplicating `plugins`. The store source
+is a one-time prerequisite; it does not modify the official catalogue or install Node in the container.
+
+The plugin store installs only the root library. That library contains its own Node runtime and worker,
+so no other files need to be copied into an original Debian-based CPA Docker container. The bundled
+runtime increases the compressed plugin download to tens of megabytes; CPA holds the archive and library
+in memory during installation. On first request, the plugin extracts the runtime into a private temporary
+directory, starts the worker, and removes the directory after a normal shutdown. The CPA process needs an
+executable writable temporary directory; set `TMPDIR` before
+starting CPA if the default is read-only or mounted `noexec`. An abrupt process termination can leave a
+`cpa-dot-*` temporary directory behind. Docker container recreation removes files in its writable layer.
+
+For manual configuration instead of the management page:
 
 ```yaml
 plugins:
@@ -50,16 +74,15 @@ plugins:
   configs:
     dot:
       enabled: true
-      priority: 1
-      worker_path: "C:/cpa-dot/worker/index.mjs"      # absolute, must exist
-      node_path: "C:/Program Files/nodejs/node.exe"   # optional, defaults to node on PATH
-      auth_path: "C:/cpa-creds/codex-auth.json"       # selected absolute path, read per request
-      request_timeout_secs: 300                       # optional, 1-86400
+      auth_path: "/root/.cli-proxy-api/example.json"
 ```
 
-Use forward slashes or escaped backslashes in those paths. The plugin rejects a relative or missing
-`worker_path` and a relative `auth_path`. Configuration is parsed at registration and again on every
-reconfigure, and a changed configuration stops the previous worker.
+`auth_path` is an absolute path inside the CPA process or container, read on every request. Existing
+`worker_path` and `node_path` configurations are still supported. Saving an account in the management
+page switches official bundled builds to their embedded runtime; configure external paths through CPA's
+plugin configuration editor if specifically required. When upgrading, an obsolete `worker_path` that no
+longer exists prevents registration, so remove both old runtime paths in CPA's configuration before the
+upgrade. The management page is available only after the plugin registers successfully.
 
 Alternatively, replace `auth_path` with `auth_paths` and explicitly select a file with `auth_index`:
 
@@ -81,10 +104,10 @@ configurations from 0.1.3 must add `auth_index` before upgrading.
 
 When the plugin is registered, CPA's plugin list includes **Dot 账号设置**, linking to
 `/v0/resource/plugins/dot/settings`. Open it, enter the CPA management key, load the account list,
-select a file-backed Codex account, and set the worker path, Node executable, and timeout. The page
-validates the account and settings before saving, and polls the runtime until it matches the saved
-configuration. If the configuration was already active, a match does not confirm a new reload. This
-does not start the worker or verify the upstream; send a request separately.
+select a file-backed Codex account, and save. The page validates the account before saving and polls
+the runtime until it matches the saved configuration. If the configuration was already active, a
+match does not confirm a new reload. This does not start the worker or verify the upstream; send a
+request separately.
 The management key stays in page memory and is cleared on refresh or close. The page may be embedded
 only by a same-origin management panel; open its URL directly for a cross-origin panel. Use HTTPS or a
 trusted local connection when entering the key. The static page is public; its account, validation,
@@ -147,9 +170,16 @@ curl http://127.0.0.1:8317/v1/chat/completions \
 ## Build
 
 ```sh
-cargo build --release   # target/<triple>/release/{cpa_dot.dll,libcpa_dot.so,libcpa_dot.dylib}
-node --test "test/*.test.mjs"  # worker tests against a simulated host
+# Compress the target platform's Node 22 executable and pass the absolute path at build time.
+gzip -c /absolute/path/to/node > /tmp/dot-node.gz
+DOT_EMBEDDED_NODE_GZ=/tmp/dot-node.gz cargo build --release
+node --test "test/*.test.mjs"
 ```
+
+Builds without `DOT_EMBEDDED_NODE_GZ` are development builds and require an explicitly configured
+external `node_path`. Published builds set this variable for each native platform. The included
+`NODE-LICENSE.txt` covers the pinned Node.js release and its third-party notices; set
+`DOT_NODE_LICENSE_PATH` to the matching license file when bundling a different Node build.
 
 Windows needs the MSVC target or a GNU toolchain with MinGW; Linux and macOS need their platform C
 toolchain. The library links only system libraries (`bcryptprimitives`, `KERNEL32`, `msvcrt`, `ntdll`,
@@ -165,7 +195,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File integration-tests/run-in
 # Real worker: stages the shipped worker, maps the Codex host to a loopback
 # fixture, and asserts non-streaming plus streaming responses end to end.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File integration-tests/run-real-worker.ps1 `
-  -CpaExe 'C:\path\to\cli-proxy-api.exe' -DotDll 'target\release\cpa_dot.dll'
+  -CpaExe 'C:\path\to\cli-proxy-api.exe' -DotDll 'target\release\cpa_dot.dll' -BundledRuntime
 ```
 
 `scripts/package.mjs` builds the release archive for the current platform, verifies its contents, and
@@ -176,6 +206,11 @@ tag matching the Cargo version is pushed.
 
 ## Licensing
 
-The plugin code is provided as-is under the MIT license. The repository retains an unmodified copy of
+The plugin code is provided as-is under the MIT license. Each release archive includes the Node.js
+license and third-party notices. Since CPA installs only the dynamic library, the installed plugin also
+serves these texts at `/v0/resource/plugins/dot/licenses`; the settings page links to them. FreeBSD
+release builds use the license supplied with their `node22` package.
+
+The repository retains an unmodified copy of
 [chatgpt-dot-bridge](https://github.com/DaBinBinah/chatgpt-dot-bridge) for reference and attribution;
 its modules are not loaded by the plugin or included in release packages.
