@@ -191,6 +191,41 @@ for (const protocol of ["responses", "chat", "anthropic"]) {
   }
 }
 
+test("rc.3 chat image request accepts streaming options and returns usage", async (t) => {
+  const f = new Fixture()
+  t.after(() => f.stop())
+  await f.wait((m) => m.type === "ready")
+  f.execute("dsh-image", "chat", true, { model: "gpt-image-2", body: {
+    messages: [{ role: "user", content: "draw a dot" }], store: false,
+    stream_options: { include_usage: true }, max_completion_tokens: 8192,
+  } })
+  const result = await f.finish("dsh-image")
+  assert.equal(result.terminal.type, "end")
+  const frames = result.body.split(/(?<=\})(?=\{)/).map(JSON.parse)
+  assert.ok(frames.some((frame) => frame.choices?.[0]?.delta?.content?.includes("aGVsbG8=")))
+  assert.deepEqual(frames.at(-1).usage, { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 })
+})
+
+test("rc.3 chat streaming options reach the upstream and preserve usage", async (t) => {
+  const f = new Fixture({ frames(thread) {
+    const turn = { threadId: thread, turnId: "turn-1" }
+    return [
+      { result: { notification: { itemAgentMessageDelta: { params: { ...turn, itemId: "msg-1", delta: "PONG" } } } } },
+      { result: { notification: { threadTokenUsageUpdated: { params: { ...turn, tokenUsage: { last: { inputTokens: "12", outputTokens: "3", totalTokens: "15" } } } } } } },
+      { result: { notification: { turnCompleted: { params: { threadId: thread, turn: { id: "turn-1", status: "TURN_STATUS_COMPLETED" } } } } } },
+    ]
+  } })
+  t.after(() => f.stop())
+  await f.wait((m) => m.type === "ready")
+  f.execute("dsh-default", "chat", true, { body: { messages: [{ role: "user", content: "hello" }],
+    stream_options: { include_usage: true }, store: false, max_completion_tokens: 8192, reasoning_effort: "high" } })
+  const result = await f.finish("dsh-default")
+  assert.equal(result.terminal.type, "end")
+  const frames = result.body.split(/(?<=\})(?=\{)/).map(JSON.parse)
+  assert.ok(frames.some((frame) => frame.choices?.[0]?.delta?.content === "PONG"))
+  assert.deepEqual(frames.at(-1).usage, { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 })
+})
+
 test("Anthropic's required token limit reaches the Dot transport", async (t) => {
   const f = new Fixture()
   t.after(() => f.stop())
@@ -356,6 +391,33 @@ test("streamed upstream errors do not disclose credentials", async (t) => {
   assert.ok(!f.stderr.includes(SECRET))
 })
 
+for (const stream of [false, true]) {
+  for (const hasUsage of [false, true]) {
+    test(`chat ${stream ? "stream" : "JSON"} preserves the local tool name and available usage`, async (t) => {
+      const f = new Fixture({ frames(thread) {
+        return [
+          ...(hasUsage ? [{ result: { notification: { threadTokenUsageUpdated: { params: { threadId: thread, turnId: "turn-1", tokenUsage: { last: { inputTokens: 12, outputTokens: 3, totalTokens: 15 } } } } } } }] : []),
+          { result: { serverRequest: { itemToolCall: { id: { string: "request-1" }, params: { threadId: thread, turnId: "turn-1", callId: "call-1", tool: "local__apply_patch", arguments: {} } } } } },
+        ]
+      } })
+      t.after(() => f.stop())
+      await f.wait((m) => m.type === "ready")
+      f.execute("alias", "chat", stream, { body: {
+        messages: [{ role: "user", content: "patch" }],
+        tools: [{ type: "function", function: { name: "apply_patch", parameters: { type: "object" } } }],
+        ...(stream ? { stream_options: { include_usage: true } } : {}),
+      } })
+      const reply = await f.finish("alias")
+      assert.equal(reply.terminal.type, "end")
+      const frames = stream ? reply.body.split(/(?<=\})(?=\{)/).map(JSON.parse) : [JSON.parse(reply.body)]
+      const calls = frames.flatMap((frame) => frame.choices.flatMap((choice) => choice.delta?.tool_calls ?? choice.message?.tool_calls ?? []))
+      assert.equal(calls[0].function.name, "apply_patch")
+      const usage = frames.find((frame) => frame.usage)?.usage
+      assert.equal(usage?.total_tokens, hasUsage ? 15 : undefined)
+    })
+  }
+}
+
 for (const protocol of ["responses", "chat", "anthropic"]) {
   test(`${protocol} resumes tool call on its original thread`, async (t) => {
     const parked = new Set()
@@ -383,9 +445,10 @@ for (const protocol of ["responses", "chat", "anthropic"]) {
     assert.match(first.body, /call-1/)
     const nextBody = protocol === "responses" ? { tools, input: [{ type: "function_call_output", call_id: "call-1", output: "ok" }] } : protocol === "chat" ? {
       tools,
+      store: false,
       messages: [
         { role: "user", content: "write" },
-        { role: "assistant", content: null, tool_calls: [{ id: "call-1", type: "function", function: { name: "write", arguments: "{}" } }] },
+        { role: "assistant", content: null, reasoning_content: "thinking", tool_calls: [{ id: "call-1", type: "function", function: { name: "write", arguments: "{}" } }] },
         { role: "tool", tool_call_id: "call-1", content: "ok" },
       ],
     } : { tools, messages: [
@@ -402,6 +465,44 @@ for (const protocol of ["responses", "chat", "anthropic"]) {
     assert.equal(calls.find((x) => x.method.endsWith("/RespondServerRequest")).request.threadId, "thread-1")
   })
 }
+
+test("chat screenshot continuation responds on the original pending thread", async (t) => {
+  const parked = new Set()
+  const f = new Fixture({
+    onAttach(streamId, _thread, count) { if (count === 1) parked.add(streamId) },
+    holdEmpty(streamId) { return parked.has(streamId) },
+    frames(thread, count) {
+      return count === 1
+        ? [{ result: { serverRequest: { itemToolCall: { id: { string: "request-1" }, params: { threadId: thread, turnId: "turn-1", callId: "call-1", tool: "screenshot", arguments: {} } } } } }]
+        : [
+          { result: { notification: { itemAgentMessageDelta: { params: { threadId: thread, turnId: "turn-1", itemId: "done", delta: "IMAGE_SEEN" } } } } },
+          { result: { notification: { turnCompleted: { params: { threadId: thread, turn: { id: "turn-1", status: "TURN_STATUS_COMPLETED" } } } } } },
+        ]
+    },
+  })
+  t.after(() => f.stop())
+  await f.wait((m) => m.type === "ready")
+  const tools = [{ type: "function", function: { name: "screenshot", parameters: { type: "object" } } }]
+  f.execute("screen-first", "chat", true, { body: { messages: [{ role: "user", content: "screenshot" }], tools } })
+  assert.equal((await f.finish("screen-first")).terminal.type, "end")
+  f.execute("screen-next", "chat", true, { body: { tools, store: false, stream_options: { include_usage: true }, messages: [
+    { role: "user", content: "screenshot" },
+    { role: "assistant", content: null, reasoning_content: "thinking", tool_calls: [{ id: "call-1", type: "function", function: { name: "screenshot", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "call-1", content: "captured screen" },
+    { role: "user", content: [{ type: "text", text: "Attached image(s) from tool result:" }, { type: "image_url", image_url: { url: "data:image/png;base64,aA==" } }] },
+  ] } })
+  const next = await f.finish("screen-next")
+  assert.equal(next.terminal.type, "end")
+  assert.match(next.body, /IMAGE_SEEN/)
+  const calls = f.host.filter((m) => m.method === "host.http.do_stream").map((m) => JSON.parse(Buffer.from(m.request.body, "base64")))
+  assert.equal(calls.filter((call) => call.method.endsWith("/Prewarm")).length, 1)
+  const responded = calls.find((call) => call.method.endsWith("/RespondServerRequest")).request
+  assert.equal(responded.threadId, "thread-1")
+  assert.deepEqual(responded.result.dynamicToolCallResponse.contentItems.values, [
+    { inputText: { text: "captured screen" } },
+    { inputImage: { imageUrl: "data:image/png;base64,aA==" } },
+  ])
+})
 
 test("ack gates worker chunks and a resumed ack continues the stream", async (t) => {
   const f = new Fixture({ frames(thread) {

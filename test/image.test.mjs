@@ -17,6 +17,15 @@ test("image requests preserve prompt and image inputs across protocols", () => {
   }
 })
 
+test("image requests accept rc.3 stream options without accepting persistence", () => {
+  const body = chat("draw", { stream: true, store: false, stream_options: { include_usage: true } })
+  assert.equal(parseImageRequest("chat", body).prompt, "draw")
+  for (const extra of [
+    { store: true }, { store: "false" }, { stream: false },
+    { stream_options: { include_usage: "yes" } }, { stream_options: { extra: true } },
+  ]) assert.throws(() => parseImageRequest("chat", { ...body, ...extra }), { httpStatus: 400 })
+})
+
 test("image requests reject unsupported options and malformed data", () => {
   for (const body of [chat("x", { n: true }), chat("x", { style: "vivid" }), chat("x", { output_format: "gif" }), chat([{ type: "text", text: "x" }, { type: "image_url", image_url: { url: "data:image/png;base64,a" } }])]) {
     assert.throws(() => parseImageRequest("chat", body), { httpStatus: 400 })

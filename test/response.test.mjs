@@ -22,7 +22,7 @@ function sse(frame) {
 }
 
 function runStream(protocol, events) {
-  const encoder = createStreamEncoder(protocol, { id: result.id, model: result.model })
+  const encoder = createStreamEncoder(protocol, { id: result.id, model: result.model, includeUsage: true })
   const frames = [...encoder.start()]
   for (const event of events) frames.push(...encoder.event(event))
   frames.push(...encoder.end())
@@ -183,6 +183,18 @@ for (const protocol of protocols) {
     }
   })
 }
+
+test("chat emits a usage chunk only when requested and measured", () => {
+  for (const includeUsage of [undefined, false, true]) {
+    for (const measured of [null, usage]) {
+      const encoder = createStreamEncoder("chat", { id: "r", model: "m", includeUsage })
+      encoder.start()
+      encoder.event({ type: "completed", usage: measured })
+      const frames = encoder.end().map(JSON.parse)
+      assert.equal(frames.some((frame) => frame.usage !== undefined), includeUsage === true && measured !== null)
+    }
+  }
+})
 
 test("interleaved content yields distinct Anthropic blocks and stable Responses items", () => {
   const events = [

@@ -408,7 +408,7 @@ export function createDotClient({ fetchImpl, credential } = {}) {
         seenCalls.set(id, signature)
         emittedOutput = true
         yield { type: "tool_call", id: callId, callId, name, arguments: args, requestId: id,
-          threadId, turnId, namespace: p.namespace ?? "", index: index++ }
+          threadId, turnId, namespace: p.namespace ?? "", index: index++, ...(usage === null ? {} : { usage }) }
         continue
       }
       const notification = frame.result?.notification

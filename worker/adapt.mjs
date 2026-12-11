@@ -62,6 +62,21 @@ function emptyExtra(value, path) {
 
 function requestExtra(request) {
   const extra = structuredClone(request.extra ?? {})
+  if (request.protocol === "chat") {
+    if (extra.store != null) {
+      if (typeof extra.store !== "boolean") fail("request.store", "expected a boolean")
+      if (extra.store) unsupported("request.store", "storing completions is not supported")
+    }
+    delete extra.store
+    if (extra.stream_options != null) {
+      if (!request.stream) fail("request.stream_options", "requires a streaming request")
+      keys(extra.stream_options, ["include_usage"], "request.stream_options")
+      if (extra.stream_options.include_usage != null && typeof extra.stream_options.include_usage !== "boolean") {
+        fail("request.stream_options.include_usage", "expected a boolean")
+      }
+    }
+    delete extra.stream_options
+  }
   for (const name of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) {
     if (extra[name] == null) continue
     if (!Number.isSafeInteger(extra[name]) || extra[name] <= 0) fail(`request.${name}`, "expected a positive integer")
@@ -394,7 +409,7 @@ function estimateChars(value) {
   if (Array.isArray(value)) return value.reduce((total, item) => total + estimateChars(item), 0)
   if (isObject(value)) {
     if (isObject(value.text) && typeof value.text.text === "string") return value.text.text.length
-    if (value.image || value.type === "image" || value.type === "input_image" || value.type === "image_url") return 3200
+    if (value.image || value.type === "image" || value.type === "input_image" || value.type === "image_url") return 3200 * 3.5
     try { return JSON.stringify(value).length } catch { return 0 }
   }
   return String(value).length
@@ -412,14 +427,52 @@ function truncateHeadTail(text, maxChars) {
   return `${value.slice(0, head)}${marker(value.length - head - tail)}${tail > 0 ? value.slice(value.length - tail) : ""}`
 }
 
-function toolOutputText(block, path) {
-  const texts = []
+function consumeChatReasoning(extra, path) {
+  for (const name of ["reasoning_content", "reasoning", "reasoning_text"]) {
+    if (extra[name] != null) string(extra[name], `${path}.${name}`)
+    delete extra[name]
+  }
+  if (extra.reasoning_details != null) {
+    if (!Array.isArray(extra.reasoning_details)) fail(`${path}.reasoning_details`, "expected an array")
+    for (const [index, raw] of extra.reasoning_details.entries()) {
+      const detailPath = `${path}.reasoning_details[${index}]`
+      const detail = object(raw, detailPath)
+      if (!["reasoning.summary", "reasoning.text", "reasoning.encrypted"].includes(detail.type)) unsupported(`${detailPath}.type`)
+      keys(detail, ["type", "id", "format", "index", "summary", "text", "signature", "data"], detailPath)
+      if (detail.id != null) string(detail.id, `${detailPath}.id`)
+      if (detail.format !== undefined) string(detail.format, `${detailPath}.format`)
+      if (detail.index !== undefined && !Number.isFinite(detail.index)) fail(`${detailPath}.index`, "expected a number")
+      const field = detail.type === "reasoning.summary" ? "summary" : detail.type === "reasoning.text" ? "text" : "data"
+      string(detail[field], `${detailPath}.${field}`)
+      if (detail.signature != null) string(detail.signature, `${detailPath}.signature`)
+      for (const name of ["summary", "text", "signature", "data"]) {
+        if (name !== field && !(name === "signature" && detail.type === "reasoning.text") && Object.hasOwn(detail, name)) {
+          unsupported(`${detailPath}.${name}`)
+        }
+      }
+    }
+  }
+  delete extra.reasoning_details
+}
+
+function historicalResult(block, path) {
+  const status = block.is_error ? " (error)" : ""
+  const turns = [{ role: "tool", text: `[Tool Result ${block.tool_call_id}${status}]:`, images: [] }]
+  let remaining = MAX_TOOL_OUTPUT_CHARS
   for (const [index, part] of block.content.entries()) {
     const partPath = `${path}.content[${index}]`
-    if (part.type === "text") texts.push(textBlock(part, partPath))
-    else texts.push("[image omitted]")
+    if (part.type === "text") {
+      const text = textBlock(part, partPath)
+      if (remaining > 0) {
+        const clipped = truncateHeadTail(text, remaining)
+        turns.push({ role: "tool", text: clipped, images: [] })
+        remaining -= clipped.length
+      }
+    } else if (part.type === "image") {
+      turns.push({ role: "tool", text: "", images: [{ image: { image: { url: imageUrl(part, partPath) } } }] })
+    }
   }
-  return truncateHeadTail(texts.join("\n"), MAX_TOOL_OUTPUT_CHARS)
+  return turns
 }
 
 function historyBudget({ model, contextWindow, baseInstructions, developerInstructions, dynamicTools }) {
@@ -435,7 +488,8 @@ function historyBudget({ model, contextWindow, baseInstructions, developerInstru
 function foldHistory(turns, maxChars) {
   const visible = turns.filter((turn) => turn.text || (turn.images && turn.images.length))
   if (!visible.length) return [{ text: { text: "Hello" } }]
-  const total = visible.reduce((sum, turn) => sum + (turn.text?.length ?? 0), 0)
+  const turnCost = (turn) => (turn.text?.length ?? 0) + estimateChars(turn.images ?? [])
+  const total = visible.reduce((sum, turn) => sum + turnCost(turn), 0)
   let selected = visible
   if (maxChars > 0 && total > maxChars) {
     const working = visible.map((turn) => ({ ...turn }))
@@ -444,18 +498,21 @@ function foldHistory(turns, maxChars) {
       const turn = working[index]
       if (turn.role === "tool" && turn.text && turn.text.length > 2000) turn.text = truncateHeadTail(turn.text, 1500)
     }
-    if (working.reduce((sum, turn) => sum + (turn.text?.length ?? 0), 0) > maxChars && working.length > 2) {
+    if (working.reduce((sum, turn) => sum + turnCost(turn), 0) > maxChars && working.length > 2) {
       const first = { ...working[0] }
       const firstCap = Math.max(2000, Math.floor(maxChars * 0.25))
       if (first.text && first.text.length > firstCap) first.text = truncateHeadTail(first.text, firstCap)
-      let remaining = Math.max(1000, maxChars - (first.text?.length ?? 0) - 120)
+      let remaining = Math.max(1000, maxChars - turnCost(first) - 120)
       const kept = []
       for (let index = working.length - 1; index >= 1; index--) {
         const item = { ...working[index] }
-        const length = item.text?.length ?? 0
+        let length = turnCost(item)
         if (!kept.length) {
-          if (length > remaining) item.text = truncateHeadTail(item.text, remaining)
-          remaining = Math.max(0, remaining - (item.text?.length ?? 0))
+          if (length > remaining && item.text) {
+            item.text = truncateHeadTail(item.text, Math.max(1, remaining - estimateChars(item.images ?? [])))
+            length = turnCost(item)
+          }
+          remaining = Math.max(0, remaining - length)
           kept.unshift(item)
           continue
         }
@@ -477,30 +534,42 @@ function foldHistory(turns, maxChars) {
     return items.length ? items : [{ text: { text: " " } }]
   }
   if (selected.every((turn) => turn.role === "user")) {
-    const texts = selected.map((turn) => turn.text).filter(Boolean)
     const items = []
-    if (texts.length) items.push({ text: { text: texts.join("\n\n") } })
-    for (const image of selected.flatMap((turn) => turn.images ?? [])) items.push(image)
+    let texts = []
+    const flush = () => {
+      if (texts.length) items.push({ text: { text: texts.join("\n\n") } })
+      texts = []
+    }
+    for (const turn of selected) {
+      if (turn.text) texts.push(turn.text)
+      if (turn.images?.length) { flush(); items.push(...turn.images) }
+    }
+    flush()
     return items.length ? items : [{ text: { text: " " } }]
   }
-  const lines = []
-  const images = []
-  for (const [index, turn] of selected.entries()) {
+  const items = []
+  let lines = []
+  const flush = () => {
+    if (lines.length) items.push({ text: { text: lines.join("\n\n") } })
+    lines = []
+  }
+  for (const turn of selected) {
     const label = turn.role === "assistant" ? "Assistant" : turn.role === "tool" ? "Tool" : "User"
     if (turn.text) lines.push(`${label}:\n${turn.text}`)
-    if (index === selected.length - 1 && turn.images?.length) images.push(...turn.images)
+    if (turn.images?.length) { flush(); items.push(...turn.images) }
   }
-  return [{ text: { text: lines.join("\n\n") } }, ...images]
+  flush()
+  return items
 }
 
 /**
- * Convert a normalized parseRequest result to Dot run options. Tool results are
- * returned separately; an empty inputItems array means the caller must resume a
- * correlated pending tool call rather than start a run. history preserves the
- * original preceding messages for correlation, not for replay during resume.
+ * Convert a normalized parseRequest result to Dot run options. Trailing tool
+ * results resume correlated pending calls; completed earlier tool rounds are
+ * represented in the folded text history of a new turn. Validated assistant
+ * reasoning replay metadata is omitted, including on newly created threads.
  * Unmapped fields and ambiguous ordering throw AdaptError (HTTP 400).
  * @param {object} request Result of parseRequest.
- * @returns {object} Detached adaptation with protocol, stream, run, toolResults and toolMeta.
+ * @returns {object} Detached adaptation with protocol, stream, includeUsage, run, toolResults and toolMeta.
  */
 export function adaptRequest(request) {
   keys(request, ["protocol", "model", "stream", "messages", "tools", "tool_choice", "reasoning_effort",
@@ -531,20 +600,27 @@ export function adaptRequest(request) {
   const instructions = { system: [], developer: [] }
   const dialogue = []
   const history = []
-  const results = []
+  let results = []
   const resultIds = new Set()
   const callIds = new Set()
+  const pendingCalls = new Set()
   let inDialogue = false
-  let inResults = false
-  let sawCall = false
+  let dialogueCount = 0
+  let deltaResults = false
+  const archiveResults = () => {
+    for (const result of results) dialogue.push(...historicalResult(result, "request.messages"))
+    results = []
+  }
   for (const [index, message] of request.messages.entries()) {
     const path = `request.messages[${index}]`
     keys(message, ["role", "content", "name", "id", "extra"], path)
-    emptyExtra(message.extra, `${path}.extra`)
-    if (message.name !== undefined) unsupported(`${path}.name`, "named messages have no Dot equivalent")
-    if (message.id !== undefined) unsupported(`${path}.id`, "message IDs have no Dot equivalent")
     const role = message.role
     if (!["system", "developer", "user", "assistant", "tool"].includes(role)) fail(`${path}.role`, "unsupported role")
+    const extra = structuredClone(message.extra ?? {})
+    if (request.protocol === "chat" && role === "assistant") consumeChatReasoning(extra, `${path}.extra`)
+    emptyExtra(extra, `${path}.extra`)
+    if (message.name !== undefined) unsupported(`${path}.name`, "named messages have no Dot equivalent")
+    if (message.id !== undefined) unsupported(`${path}.id`, "message IDs have no Dot equivalent")
     if (!Array.isArray(message.content) || message.content.length === 0) fail(`${path}.content`, "expected a non-empty array")
     if (role === "system" || role === "developer") {
       if (inDialogue) unsupported(path, "instructions after conversation input cannot be moved safely")
@@ -559,32 +635,62 @@ export function adaptRequest(request) {
     }
     inDialogue = true
     const hasResult = message.content.some((part) => part?.type === "tool_result")
+    // pi-ai emits tool images in a synthetic user message; Chat has no explicit marker.
+    const isPiToolImages = request.protocol === "chat" && role === "user" && results.length === 1 &&
+      pendingCalls.size === 0 && message.content.length > 1 &&
+      message.content[0]?.type === "text" && message.content[0]?.text === "Attached image(s) from tool result:" &&
+      message.content.slice(1).every((part) => part?.type === "image")
+    if (isPiToolImages) {
+      textBlock(message.content[0], `${path}.content[0]`)
+      for (const [i, part] of message.content.slice(1).entries()) {
+        imageUrl(part, `${path}.content[${i + 1}]`)
+        results[0].content.push(structuredClone(part))
+      }
+      history.push(structuredClone(message))
+      continue
+    }
     if (hasResult) {
       if (role !== "tool" && role !== "user") fail(`${path}.role`, "tool results require a tool or user role")
-      inResults = true
       for (const [i, part] of message.content.entries()) {
         const partPath = `${path}.content[${i}]`
         object(part, partPath)
         if (part.type !== "tool_result") unsupported(partPath, "tool results cannot be mixed with new message content")
         const result = toolResult(part, partPath)
         if (resultIds.has(result.tool_call_id)) fail(`${partPath}.tool_call_id`, "duplicate tool result")
+        if (!pendingCalls.has(result.tool_call_id)) {
+          if (request.protocol !== "responses" || (callIds.size > 0 && !deltaResults)) {
+            fail(`${partPath}.tool_call_id`, "tool result does not match a preceding call")
+          }
+          deltaResults = true
+        } else if (deltaResults) {
+          fail(`${partPath}.tool_call_id`, "tool results cannot mix delta input and full history")
+        }
+        pendingCalls.delete(result.tool_call_id)
         resultIds.add(result.tool_call_id)
         results.push(result)
       }
+      history.push(structuredClone(message))
       continue
     }
-    if (inResults) unsupported(path, "messages following tool results are not supported")
+    const adjacentResponseCall = request.protocol === "responses" && role === "assistant" &&
+      !results.length && message.content.every((part) => part?.type === "tool_call")
+    if (pendingCalls.size && !adjacentResponseCall) unsupported(path, "tool calls must be followed by their results")
+    if (results.length) { archiveResults(); deltaResults = false }
     if (role === "tool") fail(`${path}.content`, "tool messages require tool results")
-    if (sawCall && (role !== "assistant" || message.content.some((part) => part?.type !== "tool_call"))) {
-      unsupported(path, "tool calls must be followed by their results")
+    const turns = []
+    let texts = []
+    const flushText = () => {
+      if (texts.length) turns.push({ role, text: texts.join("\n"), images: [] })
+      texts = []
     }
     for (const [i, part] of message.content.entries()) {
       const partPath = `${path}.content[${i}]`
       object(part, partPath)
-      if (part.type === "text") textBlock(part, partPath)
+      if (part.type === "text") texts.push(textBlock(part, partPath))
       else if (part.type === "image") {
         if (role !== "user") unsupported(partPath, "images require a user message")
-        imageUrl(part, partPath)
+        flushText()
+        turns.push({ role, text: "", images: [{ image: { image: { url: imageUrl(part, partPath) } } }] })
       } else if (part.type === "tool_call") {
         if (role !== "assistant") fail(partPath, "tool calls require an assistant message")
         const callId = string(part.id, `${partPath}.id`, true)
@@ -595,20 +701,20 @@ export function adaptRequest(request) {
         }
         if (part.item_id !== undefined) string(part.item_id, `${partPath}.item_id`, true)
         emptyExtra(part.extra, `${partPath}.extra`)
-        if (callIds.has(callId)) fail(`${partPath}.id`, "duplicate tool call")
+        if (callIds.has(callId) || resultIds.has(callId)) fail(`${partPath}.id`, "duplicate tool call")
         callIds.add(callId)
-        sawCall = true
+        pendingCalls.add(callId)
+        texts.push(`[Tool Call ${part.name} ${callId}]: ${part.arguments}`)
       } else unsupported(`${partPath}.type`, "unsupported message content")
     }
-    dialogue.push(message)
+    flushText()
+    dialogue.push(...turns)
+    dialogueCount++
     history.push(structuredClone(message))
   }
-  if (sawCall && !results.length) unsupported("request.messages", "tool calls require matching tool results")
-  if (callIds.size && (callIds.size !== resultIds.size || [...callIds].some((id) => !resultIds.has(id)))) {
-    fail("request.messages", "tool calls and results must match")
-  }
+  if (pendingCalls.size) fail("request.messages", "tool calls and results must match")
   if (!dialogue.length && !results.length) fail("request.messages", "a user input or tool result is required")
-  if (request.previous_response_id !== null && dialogue.length > 1) {
+  if (request.previous_response_id !== null && dialogueCount > 1) {
     unsupported("request.messages", "previous_response_id requires delta input, not full history")
   }
 
@@ -626,22 +732,8 @@ export function adaptRequest(request) {
 
   let inputItems = []
   if (!results.length) {
-    const turns = []
-    for (const message of dialogue) {
-      const texts = []
-      const images = []
-      for (const part of message.content) {
-        if (part.type === "text") texts.push(part.text)
-        else if (part.type === "image") {
-          images.push({ image: { image: { url: imageUrl(part, "request.messages") } } })
-        } else if (part.type === "tool_call") {
-          texts.push(`[Tool Call ${part.name}]: ${part.arguments}`)
-        }
-      }
-      turns.push({ role: message.role, text: texts.join("\n"), images })
-    }
     const budget = historyBudget({ model, contextWindow, baseInstructions: base, developerInstructions, dynamicTools })
-    inputItems = foldHistory(turns, budget)
+    inputItems = foldHistory(dialogue, budget)
   }
 
   const run = { model, inputItems, dynamicTools }
@@ -655,6 +747,7 @@ export function adaptRequest(request) {
   return {
     protocol: request.protocol,
     stream: request.stream,
+    includeUsage: request.protocol === "chat" && request.extra?.stream_options?.include_usage === true,
     previousResponseId: request.previous_response_id,
     run,
     toolResults: results.map((result) => ({

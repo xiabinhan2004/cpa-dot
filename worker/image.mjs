@@ -137,6 +137,21 @@ export function parseImageRequest(protocol, body) {
   const n = value.n ?? 1
   if (!Number.isSafeInteger(n) || n < 1 || n > 4) throw new ImageError("request.n must be an integer from 1 to 4", 400)
   const allowed = new Set(["model", "stream", "messages", "input", "instructions", "n", "size", "quality", "background", "output_format", "max_tokens", "max_completion_tokens", "max_output_tokens"])
+  if (protocol === "chat") {
+    allowed.add("store")
+    allowed.add("stream_options")
+    if (value.store != null && value.store !== false) throw new ImageError("request.store must be false", 400)
+    if (value.stream_options != null) {
+      const options = object(value.stream_options, "request.stream_options")
+      if (!value.stream) throw new ImageError("request.stream_options requires a streaming request", 400)
+      for (const key of Object.keys(options)) {
+        if (key !== "include_usage") throw new ImageError(`request.stream_options.${key} is unsupported`, 400)
+      }
+      if (options.include_usage != null && typeof options.include_usage !== "boolean") {
+        throw new ImageError("request.stream_options.include_usage must be a boolean", 400)
+      }
+    }
+  }
   for (const [key, entry] of Object.entries(value)) {
     if (entry != null && !allowed.has(key)) throw new ImageError(`request.${key} is unsupported for image generation`, 400)
   }

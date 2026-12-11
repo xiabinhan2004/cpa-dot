@@ -3,6 +3,8 @@ param(
   [string]$CpaExe = 'F:\code\CPA-manager\cli-proxy-api.exe',
   [string]$DotDll = '',
   [string]$NodeExe = '',
+  [string]$DshPiModule = '',
+  [string]$BaselineWorkerDir = '',
   [switch]$BundledRuntime,
   [switch]$MigrateLegacyRuntime,
   [ValidateRange(5, 180)][int]$TimeoutSeconds = 60
@@ -38,6 +40,9 @@ try {
   if (-not $NodeExe) { $NodeExe = (Get-Command node.exe -ErrorAction Stop).Source }
   $NodeExe = Assert-ExistingFile $NodeExe 'Node executable'
   $upstreamScript = Assert-ExistingFile (Join-Path $here 'fake-upstream.cjs') 'Fake upstream'
+  if ($BaselineWorkerDir -and (-not $DshPiModule -or $BundledRuntime -or $MigrateLegacyRuntime)) {
+    throw 'BaselineWorkerDir requires DshPiModule and an external worker runtime'
+  }
 
   [void][System.IO.Directory]::CreateDirectory($root)
   Write-Host "Evidence directory: $root"
@@ -48,8 +53,9 @@ try {
   Copy-Item -LiteralPath $DotDll -Destination (Join-Path $root 'plugins\windows\amd64\dot.dll')
   if (-not $BundledRuntime -or $MigrateLegacyRuntime) {
     [void][System.IO.Directory]::CreateDirectory((Join-Path $root 'worker'))
+    $workerSource = if ($BaselineWorkerDir) { $BaselineWorkerDir } else { Join-Path $repoRoot 'worker' }
     foreach ($file in @('index.mjs', 'host-fetch.mjs', 'adapt.mjs', 'dot-client.mjs', 'request.mjs', 'response.mjs', 'session.mjs', 'image.mjs')) {
-      Copy-Item -LiteralPath (Join-Path $repoRoot "worker\$file") -Destination (Join-Path $root "worker\$file")
+      Copy-Item -LiteralPath (Assert-ExistingFile (Join-Path $workerSource $file) "Worker module $file") -Destination (Join-Path $root "worker\$file")
     }
   }
   $authPath = Join-Path $root 'oauth\auth.json'
@@ -150,6 +156,19 @@ $runtimeConfig
   }
   if (-not (Get-Content $cpaLog | Select-String -SimpleMatch 'pluginhost: plugin loaded') ) {
     throw 'Isolated CPA did not load the Dot plugin'
+  }
+
+  if ($DshPiModule) {
+    $DshPiModule = Assert-ExistingFile $DshPiModule 'DSH rc.3 pi-ai module'
+    $mode = if ($BaselineWorkerDir) { 'baseline-400' } else { 'success' }
+    & $NodeExe (Join-Path $here 'dsh-rc3.mjs') "http://127.0.0.1:$port" $key $DshPiModule $mode (Join-Path $root 'worker')
+    if ($LASTEXITCODE -ne 0) { throw "DSH rc.3 client integration failed with exit code $LASTEXITCODE" }
+    if ($BaselineWorkerDir) {
+      if (Test-Path -LiteralPath $upstreamRecord) { throw 'Rejected baseline request unexpectedly reached the upstream' }
+      $success = $true
+      $reason = 'DSH rc.3 HTTP 400 reproduced with the supplied old worker and did not reach upstream.'
+      return
+    }
   }
 
   $headers = @{ Authorization = "Bearer $key" }

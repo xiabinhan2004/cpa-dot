@@ -216,6 +216,7 @@ function applyEvent(event, state, threadId, turnId, toolMeta) {
       throw new DotError("Invalid Dot tool call correlation", { httpStatus: 502 })
     }
     const identity = resolveToolIdentity(toolMeta, event)
+    state.usage = event.usage ?? null
     state.toolCalls.push({
       id: event.callId,
       name: identity.name,
@@ -243,8 +244,8 @@ async function nextEvent(iterator) {
   return result.value
 }
 
-async function streamExecution(iterator, first, context, protocol, model, id, threadId, turnId, toolMeta, finalize) {
-  const encoder = createStreamEncoder(protocol, { id, model })
+async function streamExecution(iterator, first, context, protocol, model, id, threadId, turnId, toolMeta, includeUsage, finalize) {
+  const encoder = createStreamEncoder(protocol, { id, model, includeUsage })
   const state = { text: "", reasoning: "", toolCalls: [], images: [], usage: null, contextWindow: null }
   const emitFrames = async (frames) => {
     for (const frame of frames) await emitChunk(context, frame)
@@ -257,7 +258,7 @@ async function streamExecution(iterator, first, context, protocol, model, id, th
       if (["text_delta", "reasoning_delta", "image_completed"].includes(event.type)) {
         await emitFrames(encoder.event(event))
       } else if (event.type === "tool_call") {
-        await emitFrames(encoder.event(event))
+        await emitFrames(encoder.event({ type: "tool_call", ...state.toolCalls.at(-1) }))
         encoder.event({ type: "requires_action", usage: state.usage })
         await finalize("requires_action", state)
         await emitFrames(encoder.end())
@@ -303,7 +304,7 @@ async function executeImage(message, context, credential, fetchImpl) {
   const model = message.model
   const state = { ...result, text: "", reasoning: "", toolCalls: [] }
   if (message.stream) {
-    const encoder = createStreamEncoder(message.output, { id, model })
+    const encoder = createStreamEncoder(message.output, { id, model, includeUsage: message.output === "chat" && message.body.stream_options?.include_usage === true })
     const contentType = message.output === "chat" ? "application/json" : "text/event-stream; charset=utf-8"
     send({ type: "headers", id: context.id, status: 200, headers: { "content-type": [contentType] } })
     for (const frame of encoder.start()) await emitChunk(context, frame)
@@ -427,7 +428,7 @@ async function execute(message, context) {
     if (message.stream) {
       const contentType = message.output === "chat" ? "application/json" : "text/event-stream; charset=utf-8"
       send({ type: "headers", id: context.id, status: 200, headers: { "content-type": [contentType] } })
-      await streamExecution(iterator, first, context, message.output, model, id, threadId, turnId, adapted.toolMeta, finalize)
+      await streamExecution(iterator, first, context, message.output, model, id, threadId, turnId, adapted.toolMeta, adapted.includeUsage, finalize)
     } else {
       const result = await collectExecution(iterator, first, threadId, turnId, adapted.toolMeta)
       await finalize(result.status, result.state)

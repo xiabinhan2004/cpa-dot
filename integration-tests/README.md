@@ -7,7 +7,7 @@ for both release architectures. It requires Docker, host networking and a free l
 creates and removes its own temporary container and fixture files.
 
 ```sh
-node integration-tests/run-container.mjs dist/dot_0.1.7_linux_amd64.zip
+node integration-tests/run-container.mjs dist/dot_0.1.8_linux_amd64.zip
 ```
 
 ## Windows
@@ -44,7 +44,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'integration-tests\run-r
   -CpaExe 'F:\code\CPA-manager\cli-proxy-api.exe' -DotDll 'target\release\cpa_dot.dll' -BundledRuntime
 ```
 
-`-NodeExe` selects a specific Node executable and `-TimeoutSeconds` controls the startup deadline.
+`-NodeExe` selects a specific Node executable. `-DshPiModule` optionally points to the installed DSH
+rc.3 `@earendil-works/pi-ai/dist/api/openai-completions.js`; the harness invokes its actual
+`streamSimple` client against the isolated CPA and verifies its serialized fields, streamed content,
+measured usage, tool aliasing, and image-result continuation on the original thread. With
+`-BaselineWorkerDir`, it copies a supplied old worker into the isolated test
+and expects the rc.3 request to fail with HTTP 400 before the fixture upstream; it also checks which
+captured request fields the old adapter rejects. These options use only generated fixture accounts and
+the loopback upstream. `-TimeoutSeconds` controls the startup deadline.
 Both harnesses exit nonzero on failure and print the evidence directory they retain on success and on
 failure; neither recursively deletes any directory. Artifacts contain generated fixture values only
 and include `harness-result.json`, `models.json`, the captured HTTP responses, `upstream-events.jsonl`,

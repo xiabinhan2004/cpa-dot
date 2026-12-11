@@ -38,7 +38,7 @@ Unprefixed model names are not handled by this plugin; CPA keeps resolving them 
 
 1. Enable CPA's global `plugins.enabled` setting and add the Dot store source shown below. Install Dot
    through CPA's plugin store, or put the platform library in the directory CPA scans, for example
-   `plugins/windows/amd64/dot-v0.1.7.dll`. CPA derives the plugin ID from the filename;
+   `plugins/windows/amd64/dot-v0.1.8.dll`. CPA derives the plugin ID from the filename;
    `dot-v<version>.<ext>` registers as `dot`. A relative `plugins.dir` is resolved against CPA's working
    directory. The built-in official catalogue does not currently include Dot.
 2. Open **Dot 账号设置** from CPA's plugin list, enter the management key, read the account list and
@@ -141,7 +141,18 @@ curl http://127.0.0.1:8317/v1/chat/completions \
 ## Behaviour and limits
 
 - Streaming chat completions reach CPA as individual JSON chunks; CPA adds the SSE framing and the
-  trailing `[DONE]`. Responses and Anthropic streaming keep their SSE frames.
+  trailing `[DONE]`. A final usage chunk is included only when requested with
+  `stream_options.include_usage: true` and actual usage is available. Responses and Anthropic streaming
+  keep their SSE frames. Chat accepts `store: false`, but does not persist completions.
+- Validated assistant reasoning replay fields are omitted when folding a new conversation; a pending
+  tool continuation resumes the original cloud thread. Completed tool rounds are represented as text
+  in a new thread rather than restored as native tool calls. A trailing tool result requires its original
+  pending call in the same worker; after a restart or session expiry, it fails rather than silently starting
+  a new thread. For compatibility with pi-ai, a user message consisting of the exact text `Attached
+  image(s) from tool result:` followed only by images, immediately after a single tool result, is merged
+  into that result; Chat does not mark such messages separately, so the same user-authored sequence is
+  interpreted identically. History budgeting estimates each image at 3,200 tokens; actual upstream image
+  costs and request-size limits can differ.
 - A stream that fails after its headers were sent reports the failure inside the protocol stream
   (`event: error` plus `response.failed`, or the Anthropic error frame) instead of contradicting the
   `200` already sent. Those messages are fixed sentences plus the upstream status code, so upstream

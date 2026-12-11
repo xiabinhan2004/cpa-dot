@@ -11,6 +11,9 @@ const fs = require('node:fs');
 
 const RPC = '/oaiproto.codex_app_server_backend.ThreadService/';
 let threadCounter = 0;
+const threadModes = new Map();
+const attachCounts = new Map();
+const pendingResponses = new Set();
 
 function note(entry) {
   if (record) fs.appendFileSync(record, `${JSON.stringify(entry)}\n`, 'utf8');
@@ -52,7 +55,10 @@ const server = http.createServer((req, res) => {
     if (method === 'Prewarm') {
       threadCounter += 1;
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ thread: { id: `thread-${threadCounter}` } }));
+      const threadId = `thread-${threadCounter}`;
+      const tools = body.request?.dynamicTools?.values ?? [];
+      if (tools.some((tool) => tool.function?.description?.endsWith('DSH tool fixture'))) threadModes.set(threadId, 'dsh-tool');
+      res.end(JSON.stringify({ thread: { id: threadId } }));
       return;
     }
     if (method === 'AddUserMessage') {
@@ -66,11 +72,43 @@ const server = http.createServer((req, res) => {
     if (method === 'Attach') {
       const threadId = body.request?.threadId ?? 'thread-1';
       res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+      if (threadModes.get(threadId) === 'dsh-tool') {
+        const count = (attachCounts.get(threadId) ?? 0) + 1;
+        attachCounts.set(threadId, count);
+        if (count === 1) {
+          res.write(frame({ result: { serverRequest: { itemToolCall: { id: { string: 'dsh-request-1' }, params: {
+            threadId, turnId: 'turn-1', callId: 'dsh-call-1', tool: 'local__apply_patch', arguments: { patch: 'fixture' },
+          } } } } }));
+          res.end();
+        } else {
+          res.flushHeaders();
+          pendingResponses.add(res);
+          res.on('close', () => pendingResponses.delete(res));
+        }
+        return;
+      }
       res.write(frame({ result: { notification: { itemAgentMessageDelta: { params: { threadId, turnId: 'turn-1', itemId: 'msg-1', delta: 'UPSTREAM_OK' } } } } }));
       res.write(frame({ result: { notification: { threadTokenUsageUpdated: { params: { threadId, turnId: 'turn-1', tokenUsage: { last: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } } } } } } }));
       res.write(frame({ result: { notification: { turnCompleted: { params: { threadId, turn: { id: 'turn-1', status: 'TURN_STATUS_COMPLETED' } } } } } }));
       res.end();
       return;
+    }
+    if (method === 'RespondServerRequest' && threadModes.get(body.request?.threadId) === 'dsh-tool') {
+      const threadId = body.request.threadId;
+      const output = body.request.result?.dynamicToolCallResponse?.contentItems?.values ?? [];
+      const hasText = output.some((item) => item.inputText?.text === 'TOOL_OK');
+      const hasImage = output.some((item) => item.inputImage?.imageUrl === 'data:image/png;base64,aA==');
+      for (const pending of pendingResponses) {
+        pending.write(frame({ result: { notification: { itemAgentMessageDelta: { params: {
+          threadId, turnId: 'turn-1', itemId: 'msg-tool', delta: hasText && hasImage ? 'TOOL_IMAGE_OK' : 'TOOL_IMAGE_MISSING',
+        } } } } }));
+        pending.write(frame({ result: { notification: { threadTokenUsageUpdated: { params: {
+          threadId, turnId: 'turn-1', tokenUsage: { last: { inputTokens: 5, outputTokens: 2, totalTokens: 7 } },
+        } } } } }));
+        pending.write(frame({ result: { notification: { turnCompleted: { params: { threadId, turn: { id: 'turn-1', status: 'TURN_STATUS_COMPLETED' } } } } } }));
+        pending.end();
+      }
+      pendingResponses.clear();
     }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end('{}');

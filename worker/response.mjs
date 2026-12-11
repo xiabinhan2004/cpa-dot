@@ -213,13 +213,15 @@ export function encodeResponse(protocol, result) {
  * valid only after completed or requires_action. A requires_action event needs
  * at least one tool call. error() ends a failed stream instead.
  * @param {"chat"|"responses"|"anthropic"} protocol Output protocol.
- * @param {{id: string, model: string}} options Stable response id and model.
+ * @param {{id: string, model: string, includeUsage?: boolean}} options Stable response id, model and Chat usage preference.
  * @returns {{start: Function, event: Function, end: Function, error: Function}} Stream encoder.
  */
 export function createStreamEncoder(protocol, options) {
   checkProtocol(protocol)
   const id = requiredString(options?.id, "response id")
   const model = requiredString(options?.model, "model")
+  if (options?.includeUsage !== undefined && typeof options.includeUsage !== "boolean") throw new TypeError("includeUsage must be a boolean")
+  const includeUsage = options?.includeUsage === true
   const created = Math.floor(Date.now() / 1000)
   const state = {
     started: false, terminal: null, closed: false, usage: undefined, text: "", reasoning: "",
@@ -434,7 +436,7 @@ export function createStreamEncoder(protocol, options) {
       if (protocol === "chat") {
         out.push(chat({}, state.calls.length ? "tool_calls" : "stop"))
         const usage = usageFor(protocol, state.usage)
-        if (usage) out.push(JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [], usage }))
+        if (usage && includeUsage) out.push(JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [], usage }))
       } else if (protocol === "responses") {
         finishResponseItems(out)
         out.push(responses("response.completed", { response: partialResponse("completed") }))
