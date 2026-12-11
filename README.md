@@ -38,7 +38,7 @@ Unprefixed model names are not handled by this plugin; CPA keeps resolving them 
 
 1. Enable CPA's global `plugins.enabled` setting and add the Dot store source shown below. Install Dot
    through CPA's plugin store, or put the platform library in the directory CPA scans, for example
-   `plugins/windows/amd64/dot-v0.1.8.dll`. CPA derives the plugin ID from the filename;
+   `plugins/windows/amd64/dot-v0.1.9.dll`. CPA derives the plugin ID from the filename;
    `dot-v<version>.<ext>` registers as `dot`. A relative `plugins.dir` is resolved against CPA's working
    directory. The built-in official catalogue does not currently include Dot.
 2. Open **Dot 账号设置** from CPA's plugin list, enter the management key, read the account list and
@@ -78,12 +78,11 @@ plugins:
       auth_path: "/root/.cli-proxy-api/example.json"
 ```
 
-`auth_path` is an absolute path inside the CPA process or container, read on every request. Existing
-`worker_path` and `node_path` configurations are still supported. Saving an account in the management
-page switches official bundled builds to their embedded runtime; configure external paths through CPA's
-plugin configuration editor if specifically required. When upgrading, an obsolete `worker_path` that no
-longer exists prevents registration, so remove both old runtime paths in CPA's configuration before the
-upgrade. The management page is available only after the plugin registers successfully.
+`auth_path` is an absolute path inside the CPA process or container, read on every request. Official
+bundled builds always use their embedded worker and Node, ignoring legacy `worker_path` and `node_path`
+even when those files are missing. Existing account selection and other settings remain unchanged; the
+legacy keys stay in CPA's configuration until removed or an account is saved from the management page.
+Explicit external runtime paths remain available only in development builds without bundled Node.
 
 Alternatively, replace `auth_path` with `auth_paths` and explicitly select a file with `auth_index`:
 
@@ -195,7 +194,8 @@ node --test "test/*.test.mjs"
 ```
 
 Builds without `DOT_EMBEDDED_NODE_GZ` are development builds and require an explicitly configured
-external `node_path`. Published builds set this variable for each native platform. The included
+external `node_path`; they may also use a valid absolute `worker_path`. Published builds set this variable
+for each native platform and ignore both external runtime paths. The included
 `NODE-LICENSE.txt` covers the pinned Node.js release and its third-party notices; set
 `DOT_NODE_LICENSE_PATH` to the matching license file when bundling a different Node build.
 

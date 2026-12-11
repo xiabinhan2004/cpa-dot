@@ -80,13 +80,24 @@ struct RawConfig {
 
 impl RawConfig {
     fn into_config(self) -> Result<Config, String> {
-        let worker_path = self.worker_path.trim().to_owned();
-        if !worker_path.is_empty() && !Path::new(&worker_path).is_absolute() {
-            return Err("worker_path must be an absolute path to the Dot worker entry file".into());
-        }
-        if !worker_path.is_empty() && !Path::new(&worker_path).is_file() {
-            return Err("worker_path does not name an existing file".into());
-        }
+        self.into_config_for_runtime(crate::embedded::bundled_node_available())
+    }
+
+    fn into_config_for_runtime(self, bundled: bool) -> Result<Config, String> {
+        let worker_path = if bundled {
+            String::new()
+        } else {
+            let path = self.worker_path.trim().to_owned();
+            if !path.is_empty() && !Path::new(&path).is_absolute() {
+                return Err(
+                    "worker_path must be an absolute path to the Dot worker entry file".into(),
+                );
+            }
+            if !path.is_empty() && !Path::new(&path).is_file() {
+                return Err("worker_path does not name an existing file".into());
+            }
+            path
+        };
         let auth_paths_configured = self.auth_path.is_some() || self.auth_paths.is_some();
         let auth_paths = match (self.auth_path, self.auth_paths) {
             (Some(_), Some(_)) => return Err("use either auth_path or auth_paths, not both".into()),
@@ -122,9 +133,13 @@ impl RawConfig {
                 return Err("auth_index is outside the configured authentication file list".into());
             }
         }
-        let node_path = match self.node_path.trim() {
-            "" => "node".to_owned(),
-            value => value.to_owned(),
+        let node_path = if bundled {
+            "node".to_owned()
+        } else {
+            match self.node_path.trim() {
+                "" => "node".to_owned(),
+                value => value.to_owned(),
+            }
         };
         let request_timeout_secs = self.request_timeout_secs.unwrap_or(300);
         if !(1..=86_400).contains(&request_timeout_secs) {
@@ -234,7 +249,14 @@ mod tests {
                 .unwrap();
         assert!(!config.model_access_enabled);
         assert!(config.auth_path.is_empty());
-        assert_eq!(config.worker_path, worker);
+        assert_eq!(
+            config.worker_path,
+            if crate::embedded::bundled_node_available() {
+                ""
+            } else {
+                &worker
+            }
+        );
         assert!(parse(b"model_access_enabled: invalid\n").is_err());
     }
 
@@ -304,7 +326,8 @@ mod tests {
         assert_eq!(config.auth_path, auth);
         assert!(config.worker_path.is_empty());
         assert!(parse(b"dot:\n  worker_path: \"/tmp/w.js\"\n".as_slice()).is_err());
-        assert!(parse(b"worker_path: \"relative.js\"\n".as_slice()).is_err());
+        let relative = parse(b"worker_path: \"relative.js\"\n".as_slice());
+        assert_eq!(relative.is_ok(), crate::embedded::bundled_node_available());
         assert!(parse(b"just a scalar".as_slice()).is_err());
         assert!(parse(b"unexpected_field: 1\n".as_slice()).is_err());
         assert_eq!(
@@ -313,8 +336,44 @@ mod tests {
         );
         assert_eq!(
             parse(b"node_path: custom-node\n").unwrap().node_path,
-            "custom-node"
+            if crate::embedded::bundled_node_available() {
+                "node"
+            } else {
+                "custom-node"
+            }
         );
+    }
+
+    #[test]
+    fn bundled_runtime_ignores_legacy_paths_and_preserves_other_settings() {
+        let auth = std::env::current_exe()
+            .unwrap()
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let yaml = format!(
+            "worker_path: relative-missing-worker.mjs\nnode_path: missing-node\nauth_paths: ['{auth}', '{auth}']\nauth_index: 1\nmodel_access_enabled: false\nrequest_timeout_secs: 23\nenabled: true\npriority: 7\n"
+        );
+        let parse_raw = || yaml_serde::from_slice::<RawConfig>(yaml.as_bytes()).unwrap();
+        let config = parse_raw().into_config_for_runtime(true).unwrap();
+        assert_eq!(config.worker_path, "");
+        assert_eq!(config.node_path, "node");
+        assert_eq!(config.auth_path, auth);
+        assert_eq!(config.auth_paths.len(), 2);
+        assert_eq!(config.auth_index, Some(1));
+        assert!(!config.model_access_enabled);
+        assert_eq!(config.request_timeout_secs, 23);
+        assert!(parse_raw().into_config_for_runtime(false).is_err());
+
+        let missing = std::env::temp_dir().join("dot-missing-legacy-worker-fixture.mjs");
+        let missing_yaml = format!(
+            "worker_path: '{}'\n",
+            missing.display().to_string().replace('\\', "/")
+        );
+        let raw: RawConfig = yaml_serde::from_slice(missing_yaml.as_bytes()).unwrap();
+        assert!(raw.into_config_for_runtime(true).is_ok());
+        let raw: RawConfig = yaml_serde::from_slice(missing_yaml.as_bytes()).unwrap();
+        assert!(raw.into_config_for_runtime(false).is_err());
     }
 
     #[test]

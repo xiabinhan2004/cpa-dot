@@ -2,12 +2,13 @@
 
 `run-container.mjs` runs the original `eceasy/cli-proxy-api:v8.0.16` image with a local fixture-only
 store and upstream. It installs the Linux archive through CPA's store, selects a generated account via
-management APIs and verifies a successful `dot/` request and model access toggle without Node in the image. Linux CI runs this
+management APIs and verifies a successful `dot/` request, stale legacy paths across restart, and model
+access toggle without Node in the image. Linux CI runs this
 for both release architectures. It requires Docker, host networking and a free local port 24817; it
 creates and removes its own temporary container and fixture files.
 
 ```sh
-node integration-tests/run-container.mjs dist/dot_0.1.8_linux_amd64.zip
+node integration-tests/run-container.mjs dist/dot_0.1.9_linux_amd64.zip
 ```
 
 ## Windows
@@ -26,8 +27,12 @@ configuration preservation, asynchronous reload, model hiding and request reject
 re-enabling the models, and execution with the newly selected fixture account. Run it with
 `-StartDisabledWithoutAccount` to save disabled access, restart CPA, and toggle without an account.
 
-`run-real-worker.ps1` normally stages the checkout's `worker/`; `-BundledRuntime` instead uses the
-runtime embedded in the supplied release DLL and removes Node from the CPA process PATH. It starts a
+`run-real-worker.ps1` normally stages the checkout's `worker/` for a development DLL; `-BundledRuntime`
+instead uses the runtime embedded in the supplied release DLL and removes Node from the CPA process PATH.
+Add `-MigrateLegacyRuntime` to configure existing poison worker and Node paths, or add both
+`-MigrateLegacyRuntime -MissingLegacyRuntime` to configure missing paths. Both verify a successful
+request before account save, preserve account selection and other settings, and verify account switching.
+It starts a
 loopback fixture upstream (`fake-upstream.cjs`) and points the worker at it with
 `DOT_UPSTREAM_OVERRIDE`. It asserts that the image model is registered, that a
 non-streaming chat completion returns the fixture text, that a streaming Responses request carries

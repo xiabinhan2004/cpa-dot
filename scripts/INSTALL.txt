@@ -13,6 +13,9 @@ Linux, Windows, or macOS. FreeBSD requires the system libraries of node22.
    load the accounts and save an existing file-backed Codex/ChatGPT account.
 3. Request a model such as dot/gpt-6.2-sol to verify the account and upstream.
 
+Bundled releases ignore old worker_path and node_path settings automatically,
+including missing paths. Existing account selection and other settings are kept.
+
 The CPA process needs a writable, executable temporary directory. On Unix, set
 TMPDIR before starting CPA when the default temporary mount is read-only or
 noexec. Temporary runtime files are removed on normal shutdown; an abrupt stop

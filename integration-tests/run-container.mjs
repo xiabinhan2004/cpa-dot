@@ -147,6 +147,22 @@ async function main() {
     body: JSON.stringify({ model: 'dot/gpt-6.2-sol', messages: [{ role: 'user', content: 'fixture' }] }) })
   assert.equal(response.choices[0].message.content, 'CONTAINER_OK')
   assert.ok(['Prewarm', 'Attach', 'AddUserMessage'].every(method => events.includes(method)))
+  await api(base, '/v0/management/plugins/dot/config', { method: 'PATCH', headers: jsonHeaders,
+    body: JSON.stringify({ worker_path: '/missing/legacy-worker.mjs', node_path: '/missing/legacy-node' }) })
+  await waitFor('legacy runtime configuration', async () => {
+    const saved = await api(base, '/v0/management/plugins/dot/config')
+    const state = await api(base, '/v0/management/plugins/dot/runtime')
+    return saved.worker_path === '/missing/legacy-worker.mjs' && saved.node_path === '/missing/legacy-node' &&
+      state.accepting && state.auth_path === account.path && !state.worker_path && state.node_path === 'node'
+  })
+  docker('restart', container)
+  await waitFor('embedded runtime after restart with stale legacy paths', async () => {
+    const state = await api(base, '/v0/management/plugins/dot/runtime')
+    return state.accepting && state.bundled_node_available && state.auth_path === account.path && !state.worker_path && state.node_path === 'node'
+  })
+  const migrated = await api(base, '/v1/chat/completions', { management: false, method: 'POST', headers: jsonHeaders,
+    body: JSON.stringify({ model: 'dot/gpt-6.2-sol', messages: [{ role: 'user', content: 'legacy fixture' }] }) })
+  assert.equal(migrated.choices[0].message.content, 'CONTAINER_OK')
   for (const enabled of [false, true]) {
     await api(base, '/v0/management/plugins/dot/config', { method: 'PATCH', headers: jsonHeaders, body: JSON.stringify({ model_access_enabled: enabled }) })
     await waitFor('model switch reload', async () => {
@@ -176,6 +192,10 @@ async function main() {
         const models = await api(base, '/v1/models', { management: false })
         return !models.data?.some(model => model.id === 'dot/gpt-6.2-sol')
       })
+      const migratedConfig = await api(base, '/v0/management/plugins/dot/config')
+      assert.equal(migratedConfig.worker_path, '/missing/legacy-worker.mjs')
+      assert.equal(migratedConfig.node_path, '/missing/legacy-node')
+      assert.equal(migratedConfig.auth_path, account.path)
     }
   }
   const resumed = await api(base, '/v1/chat/completions', { management: false, method: 'POST', headers: jsonHeaders,

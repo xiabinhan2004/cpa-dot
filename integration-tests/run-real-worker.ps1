@@ -7,6 +7,7 @@ param(
   [string]$BaselineWorkerDir = '',
   [switch]$BundledRuntime,
   [switch]$MigrateLegacyRuntime,
+  [switch]$MissingLegacyRuntime,
   [ValidateRange(5, 180)][int]$TimeoutSeconds = 60
 )
 
@@ -40,6 +41,8 @@ try {
   if (-not $NodeExe) { $NodeExe = (Get-Command node.exe -ErrorAction Stop).Source }
   $NodeExe = Assert-ExistingFile $NodeExe 'Node executable'
   $upstreamScript = Assert-ExistingFile (Join-Path $here 'fake-upstream.cjs') 'Fake upstream'
+  if ($MigrateLegacyRuntime -and -not $BundledRuntime) { throw 'MigrateLegacyRuntime requires BundledRuntime' }
+  if ($MissingLegacyRuntime -and -not $MigrateLegacyRuntime) { throw 'MissingLegacyRuntime requires MigrateLegacyRuntime' }
   if ($BaselineWorkerDir -and (-not $DshPiModule -or $BundledRuntime -or $MigrateLegacyRuntime)) {
     throw 'BaselineWorkerDir requires DshPiModule and an external worker runtime'
   }
@@ -51,12 +54,16 @@ try {
   }
   Copy-Item -LiteralPath $CpaExe -Destination (Join-Path $root 'cli-proxy-api.exe')
   Copy-Item -LiteralPath $DotDll -Destination (Join-Path $root 'plugins\windows\amd64\dot.dll')
-  if (-not $BundledRuntime -or $MigrateLegacyRuntime) {
+  if (-not $BundledRuntime) {
     [void][System.IO.Directory]::CreateDirectory((Join-Path $root 'worker'))
     $workerSource = if ($BaselineWorkerDir) { $BaselineWorkerDir } else { Join-Path $repoRoot 'worker' }
     foreach ($file in @('index.mjs', 'host-fetch.mjs', 'adapt.mjs', 'dot-client.mjs', 'request.mjs', 'response.mjs', 'session.mjs', 'image.mjs')) {
       Copy-Item -LiteralPath (Assert-ExistingFile (Join-Path $workerSource $file) "Worker module $file") -Destination (Join-Path $root "worker\$file")
     }
+  } elseif ($MigrateLegacyRuntime -and -not $MissingLegacyRuntime) {
+    [void][System.IO.Directory]::CreateDirectory((Join-Path $root 'worker'))
+    Write-Utf8 (Join-Path $root 'worker\index.mjs') "process.stderr.write('unexpected legacy worker'); process.exit(41);`n"
+    Copy-Item -LiteralPath (Assert-ExistingFile (Join-Path $env:SystemRoot 'System32\cmd.exe') 'Poison legacy Node') -Destination (Join-Path $root 'legacy-node.exe')
   }
   $authPath = Join-Path $root 'oauth\auth.json'
   $otherAuthPath = Join-Path $root 'oauth\other-auth.json'
@@ -83,9 +90,10 @@ try {
   $configPath = Join-Path $root 'config.yaml'
   $cpaLog = Join-Path $root 'cpa-stdio.log'
   $forward = { param($p) $p.Replace('\', '/') }
+  $legacyNode = if ($MigrateLegacyRuntime) { Join-Path $root 'legacy-node.exe' } else { $NodeExe }
   $runtimeConfig = if ($BundledRuntime -and -not $MigrateLegacyRuntime) { '' } else { @"
       worker_path: "$(& $forward (Join-Path $root 'worker/index.mjs'))"
-      node_path: "$(& $forward $NodeExe)"
+      node_path: "$(& $forward $legacyNode)"
 "@ }
   $cfg = @"
 config-version: 8
@@ -134,7 +142,7 @@ $runtimeConfig
   # production host allowlist; production never sets it.
   $env:DOT_UPSTREAM_OVERRIDE = "127.0.0.1:$upstreamPort"
   $savedPath = $env:PATH
-  if ($BundledRuntime -and -not $MigrateLegacyRuntime) { $env:PATH = (Join-Path $env:SystemRoot 'System32') }
+  if ($BundledRuntime) { $env:PATH = (Join-Path $env:SystemRoot 'System32') }
   try {
     $cpaProc = Start-Process -FilePath (Join-Path $root 'cli-proxy-api.exe') -ArgumentList @('-config', $configPath, '-local-model') `
       -WorkingDirectory (Join-Path $root 'state') -PassThru -NoNewWindow `
@@ -215,7 +223,16 @@ $runtimeConfig
   if ($other.Count -ne 1) { throw 'Secondary fixture account is not available in the management list' }
   $runtimeBefore = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v0/management/plugins/dot/runtime" -Headers $managementHeaders -TimeoutSec 20
   if ($BundledRuntime -and -not $runtimeBefore.bundled_node_available) { throw 'Release DLL does not contain Node' }
-  if ($MigrateLegacyRuntime -and -not $runtimeBefore.worker_path) { throw 'Legacy worker path was not loaded before migration' }
+  if ($MigrateLegacyRuntime) {
+    if ($runtimeBefore.worker_path -or $runtimeBefore.node_path -ne 'node') { throw 'Legacy runtime paths were not ignored' }
+    if ($runtimeBefore.auth_path.Replace('\', '/') -ne (& $forward $authPath) -or $runtimeBefore.request_timeout_secs -ne 30 -or -not $runtimeBefore.model_access_enabled) {
+      throw 'Existing account selection or other settings changed during runtime migration'
+    }
+    $beforeSave = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v0/management/plugins/dot/config" -Headers $managementHeaders -TimeoutSec 20
+    if (-not $beforeSave.worker_path -or -not $beforeSave.node_path -or $beforeSave.auth_paths.Count -ne 2 -or $beforeSave.auth_index -ne 1 -or $beforeSave.priority -ne 1) {
+      throw 'Legacy configuration was unexpectedly changed before account save'
+    }
+  }
   $workerPath = if ($BundledRuntime) { '' } else { $runtimeBefore.worker_path }
   $nodePath = if ($BundledRuntime) { 'node' } else { $runtimeBefore.node_path }
   $settings = @{ worker_path = $workerPath; node_path = $nodePath; auth_path = $other[0].path; request_timeout_secs = 30 }

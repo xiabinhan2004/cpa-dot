@@ -87,7 +87,7 @@ int main(int argc, char **argv) {
     fputs("{\"access_token\":\"fixture-smoke-token\"}", auth);
     if (fclose(auth) != 0) { remove(path); return 1; }
     char config[8192];
-    count = snprintf(config, sizeof(config), "auth_path: '%s'\n", path);
+    count = snprintf(config, sizeof(config), "auth_path: '%s'\nworker_path: 'missing-legacy-worker.mjs'\nnode_path: 'missing-legacy-node'\n", path);
     if (count < 0 || (size_t)count >= sizeof(config)) { remove(path); return 1; }
     char *config64 = encode64(config);
     char *payload64 = encode64("{\"model\":\"dot/gpt-6.2-sol\",\"messages\":[{\"role\":\"user\",\"content\":\"fixture\"}]}");
@@ -134,6 +134,6 @@ done:
     dlclose(library);
 #endif
     if (!valid) { fprintf(stderr, "embedded worker did not reach the host fixture\n"); return 1; }
-    puts("Embedded worker reached the host HTTP callback with only an authentication path");
+    puts("Embedded worker reached the host HTTP callback despite stale legacy paths");
     return 0;
 }

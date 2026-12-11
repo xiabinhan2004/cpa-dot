@@ -590,7 +590,8 @@ mod tests {
                 worker_path: script.into(),
                 ..crate::config::Config::default()
             };
-            let launch = crate::embedded::prepare(&config).expect("prepare fixture worker");
+            let launch =
+                crate::embedded::prepare_external(&config).expect("prepare fixture worker");
             Self(Worker::start(launch).expect("start fixture worker"))
         }
     }

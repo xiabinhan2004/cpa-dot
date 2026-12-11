@@ -78,6 +78,14 @@ pub fn bundled_node_available() -> bool {
 }
 
 pub fn prepare(config: &Config) -> Result<Launch, String> {
+    prepare_runtime(config, NODE)
+}
+
+fn prepare_runtime(config: &Config, bundled_node: &[u8]) -> Result<Launch, String> {
+    if !bundled_node.is_empty() {
+        return prepare_with_node("node", bundled_node)
+            .map_err(|error| format!("Unable to prepare bundled Dot runtime: {error}"));
+    }
     if !config.worker_path.is_empty() {
         return Ok(Launch {
             node: PathBuf::from(&config.node_path),
@@ -85,10 +93,16 @@ pub fn prepare(config: &Config) -> Result<Launch, String> {
             _directory: None,
         });
     }
-    prepare_embedded(&config.node_path)
+    prepare_with_node(&config.node_path, bundled_node)
         .map_err(|error| format!("Unable to prepare bundled Dot runtime: {error}"))
 }
 
+#[cfg(test)]
+pub(crate) fn prepare_external(config: &Config) -> Result<Launch, String> {
+    prepare_runtime(config, &[])
+}
+
+#[cfg(test)]
 fn prepare_embedded(node_override: &str) -> io::Result<Launch> {
     prepare_with_node(node_override, NODE)
 }
@@ -178,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn actual_release_bundle_starts_with_embedded_worker() {
+    fn actual_release_bundle_ignores_legacy_paths_and_starts() {
         if NODE.is_empty() {
             assert!(
                 std::env::var_os("DOT_REQUIRE_BUNDLED_NODE").is_none(),
@@ -186,7 +200,12 @@ mod tests {
             );
             return;
         }
-        let launch = prepare_with_node("node", NODE).unwrap();
+        let config = Config {
+            worker_path: "missing-legacy-worker.mjs".into(),
+            node_path: "missing-legacy-node".into(),
+            ..Config::default()
+        };
+        let launch = prepare(&config).unwrap();
         let directory = launch.worker.parent().unwrap().to_path_buf();
         assert_eq!(launch.node.parent(), Some(directory.as_path()));
         let worker = Worker::start(launch).unwrap();
@@ -196,19 +215,24 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_corrupt_bundle_fails() {
+    fn missing_or_corrupt_bundle_fails_without_external_fallback() {
+        let config = Config {
+            worker_path: "external-worker.mjs".into(),
+            node_path: "external-node".into(),
+            ..Config::default()
+        };
         assert!(prepare_with_node("node", &[]).is_err());
-        assert!(prepare_with_node("node", b"not gzip").is_err());
+        assert!(prepare_runtime(&config, b"not gzip").is_err());
     }
 
     #[test]
-    fn explicit_worker_paths_are_preserved() {
+    fn development_build_preserves_explicit_worker_paths() {
         let config = Config {
             worker_path: "/explicit/worker.mjs".into(),
             node_path: "custom-node".into(),
             ..Config::default()
         };
-        let launch = prepare(&config).unwrap();
+        let launch = prepare_external(&config).unwrap();
         assert_eq!(launch.worker, PathBuf::from("/explicit/worker.mjs"));
         assert_eq!(launch.node, PathBuf::from("custom-node"));
         assert!(launch._directory.is_none());

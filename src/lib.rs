@@ -190,8 +190,8 @@ fn registration() -> Value {
             "GitHubRepository": "https://github.com/xiabinhan2004/cpa-dot",
             "Logo": "",
             "ConfigFields": [
-                { "Name": "worker_path", "Type": "string", "Description": "Optional absolute path to an external worker; defaults to the bundled worker." },
-                { "Name": "node_path", "Type": "string", "Description": "Optional Node.js 22 or newer executable; defaults to the bundled runtime when using the bundled worker." },
+                { "Name": "worker_path", "Type": "string", "Description": "Development builds only: optional absolute path to an external worker. Ignored by bundled releases." },
+                { "Name": "node_path", "Type": "string", "Description": "Development builds only: Node.js 22 or newer executable. Ignored by bundled releases." },
                 { "Name": "auth_path", "Type": "string", "Description": "Absolute path to the selected Codex/ChatGPT authentication JSON file, read on each request." },
                 { "Name": "auth_paths", "Type": "array", "Description": "Optional candidate authentication paths. Use instead of auth_path and set auth_index if there is more than one." },
                 { "Name": "auth_index", "Type": "integer", "Description": "Zero-based index of the selected file in auth_paths; required when multiple files are configured." },
