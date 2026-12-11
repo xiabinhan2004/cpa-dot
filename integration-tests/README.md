@@ -19,8 +19,9 @@ fixtures into a new temporary directory, uses a separate CPA OAuth directory and
 authentication files, explicitly selects the second file, disables model catalogue downloads and
 management-panel updates, and never touches a running CPA instance.
 
-`run-integration.ps1` uses a simulated worker (`fake-worker.cjs`). It proves native loading, model
-registration, `dot/` routing, explicit selection of the second authentication file, IPC framing, chunk
+`run-integration.ps1` uses a simulated worker (`fake-worker.cjs`) and requires a development DLL built
+without `DOT_EMBEDDED_NODE_GZ`; a bundled release DLL ignores the external fixture path. It proves native
+loading, model registration, `dot/` routing, explicit selection of the second authentication file, IPC framing, chunk
 acknowledgement and unprefixed-model fallthrough without depending on the real worker. It also verifies
 menu registration, management-key access control, account list redaction, invalid settings rejection,
 configuration preservation, asynchronous reload, model hiding and request rejection while access is disabled,
@@ -42,9 +43,12 @@ all with the explicitly selected second fixture credential. It then changes acco
 management API and verifies that the real worker sends the newly selected fixture credential upstream.
 
 ```powershell
+Remove-Item Env:DOT_EMBEDDED_NODE_GZ -ErrorAction SilentlyContinue
+cargo build --release --target x86_64-pc-windows-msvc --target-dir target/dev-integration
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'integration-tests\run-integration.ps1' `
-  -CpaExe 'F:\code\CPA-manager\cli-proxy-api.exe' -DotDll 'target\release\cpa_dot.dll'
+  -CpaExe 'F:\code\CPA-manager\cli-proxy-api.exe' -DotDll 'target\dev-integration\x86_64-pc-windows-msvc\release\cpa_dot.dll'
 
+# Use a separate DLL built with DOT_EMBEDDED_NODE_GZ for the bundled-runtime test.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'integration-tests\run-real-worker.ps1' `
   -CpaExe 'F:\code\CPA-manager\cli-proxy-api.exe' -DotDll 'target\release\cpa_dot.dll' -BundledRuntime
 ```

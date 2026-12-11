@@ -267,6 +267,31 @@ function validateResponse(item, response) {
   }
 }
 
+async function assertDevelopmentRuntime() {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    assert(processAlive(), 'owned CPA exited before runtime verification');
+    let response;
+    try {
+      if (ownsListener()) response = await managementRequest('/v0/management/plugins/dot/runtime');
+    } catch (error) {
+      if (!processAlive()) throw error;
+    }
+    if (response?.status === 200) {
+      const state = JSON.parse(response.body);
+      if (state.accepting) {
+        assert(state.bundled_node_available === false,
+          'fake worker requires a development DLL built without DOT_EMBEDDED_NODE_GZ');
+        assert(normalizedPath(state.worker_path) === normalizedPath(path.join(root, 'fixture', 'fake-worker.cjs')),
+          'development DLL did not load the fake worker path');
+        return;
+      }
+    }
+    await delay(250);
+  }
+  throw new Error('Dot development runtime did not become ready');
+}
+
 async function verifyDisabledStartup() {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
@@ -303,6 +328,7 @@ async function verifyDisabledStartup() {
 }
 
 async function main() {
+  await assertDevelopmentRuntime();
   if (startDisabledWithoutAccount) {
     await verifyDisabledStartup();
     results.success = true;

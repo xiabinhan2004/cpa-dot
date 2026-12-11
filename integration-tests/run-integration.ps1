@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
   [string]$CpaExe = 'F:\code\CPA-manager\cli-proxy-api.exe',
-  [string]$DotDll = (Join-Path $PSScriptRoot '..\target\release\cpa_dot.dll'),
+  [string]$DotDll = (Join-Path $PSScriptRoot '..\target\dev-integration\x86_64-pc-windows-msvc\release\cpa_dot.dll'),
   [string]$NodeExe = '',
   [switch]$StartDisabledWithoutAccount,
   [ValidateRange(5, 180)][int]$TimeoutSeconds = 45

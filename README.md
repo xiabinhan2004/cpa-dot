@@ -206,12 +206,13 @@ toolchain. The library links only system libraries (`bcryptprimitives`, `KERNEL3
 `integration-tests/` runs the real CPA binary against the built library:
 
 ```powershell
-# Simulated worker: proves native loading, model registration, routing and IPC framing.
+# Simulated worker: use a separate development build without an embedded Node runtime.
+Remove-Item Env:DOT_EMBEDDED_NODE_GZ -ErrorAction SilentlyContinue
+cargo build --release --target x86_64-pc-windows-msvc --target-dir target/dev-integration
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File integration-tests/run-integration.ps1 `
-  -CpaExe 'C:\path\to\cli-proxy-api.exe' -DotDll 'target\release\cpa_dot.dll'
+  -CpaExe 'C:\path\to\cli-proxy-api.exe' -DotDll 'target\dev-integration\x86_64-pc-windows-msvc\release\cpa_dot.dll'
 
-# Real worker: stages the shipped worker, maps the Codex host to a loopback
-# fixture, and asserts non-streaming plus streaming responses end to end.
+# Real worker: use the bundled release build with a loopback upstream fixture.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File integration-tests/run-real-worker.ps1 `
   -CpaExe 'C:\path\to\cli-proxy-api.exe' -DotDll 'target\release\cpa_dot.dll' -BundledRuntime
 ```

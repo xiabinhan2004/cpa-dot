@@ -6,7 +6,7 @@
       "name": "CPA Dot",
       "description": "Serves ChatGPT Dot (Codex Cloud) models through an existing Codex or ChatGPT authentication file, with Chat Completions, Responses, and Anthropic Messages support.",
       "author": "xiabinhan2004",
-      "version": "0.1.8",
+      "version": "0.1.9",
       "repository": "https://github.com/xiabinhan2004/cpa-dot",
       "homepage": "https://github.com/xiabinhan2004/cpa-dot",
       "license": "MIT",
