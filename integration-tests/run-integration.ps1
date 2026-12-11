@@ -277,7 +277,17 @@ $authConfig
   $nativeStarted = $true
   Write-Host "Started isolated CPA pid=$pidOwned port=$port"
   $verifyArgs = @('--root', $root, '--pid', "$pidOwned", '--port', "$port", '--key', $key, '--management-key', $managementKey, '--timeout', "$TimeoutSeconds", '--log', $cpaLog)
-  if ($StartDisabledWithoutAccount) { $verifyArgs += '--start-disabled-without-account' }
+  if ($StartDisabledWithoutAccount) {
+    & $NodeExe $verifier @verifyArgs '--save-disabled-before-restart'
+    if ($LASTEXITCODE -ne 0) { throw "Pre-restart verifier failed with exit code $LASTEXITCODE" }
+    [DotIntegrationJob]::StopAndClose($jobHandle)
+    $jobHandle = [IntPtr]::Zero
+    $jobHandle = [DotIntegrationJob]::Create()
+    $restartLog = Join-Path $root 'cpa-restart-stdio.log'
+    $pidOwned = [DotIntegrationJob]::Start($jobHandle, $copiedExe, $configPath, (Join-Path $root 'state'), $restartLog, $environment)
+    Write-Host "Restarted isolated CPA pid=$pidOwned port=$port"
+    $verifyArgs = @('--root', $root, '--pid', "$pidOwned", '--port', "$port", '--key', $key, '--management-key', $managementKey, '--timeout', "$TimeoutSeconds", '--log', $restartLog, '--start-disabled-without-account')
+  }
   & $NodeExe $verifier @verifyArgs
   if ($LASTEXITCODE -ne 0) { throw "Node verifier failed with exit code $LASTEXITCODE" }
   $success = $true

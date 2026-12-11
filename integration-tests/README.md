@@ -24,7 +24,7 @@ acknowledgement and unprefixed-model fallthrough without depending on the real w
 menu registration, management-key access control, account list redaction, invalid settings rejection,
 configuration preservation, asynchronous reload, model hiding and request rejection while access is disabled,
 re-enabling the models, and execution with the newly selected fixture account. Run it with
-`-StartDisabledWithoutAccount` to check startup with saved disabled access and toggling without an account.
+`-StartDisabledWithoutAccount` to save disabled access, restart CPA, and toggle without an account.
 
 `run-real-worker.ps1` normally stages the checkout's `worker/`; `-BundledRuntime` instead uses the
 runtime embedded in the supplied release DLL and removes Node from the CPA process PATH. It starts a

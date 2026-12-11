@@ -18,6 +18,7 @@ const managementKey = argument('management-key');
 const timeout = Number(argument('timeout')) * 1000;
 const log = argument('log');
 const startDisabledWithoutAccount = process.argv.includes('--start-disabled-without-account');
+const saveDisabledBeforeRestart = process.argv.includes('--save-disabled-before-restart');
 const records = path.join(root, 'worker-events.jsonl');
 const output = path.join(root, 'verification.json');
 const models = ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol',
@@ -304,6 +305,20 @@ async function verifyDisabledStartup() {
 async function main() {
   if (startDisabledWithoutAccount) {
     await verifyDisabledStartup();
+    results.success = true;
+    return;
+  }
+  if (saveDisabledBeforeRestart) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      assert(processAlive(), 'owned CPA exited before startup');
+      try { if (ownsListener() && (await managementRequest('/v0/management/plugins/dot/runtime')).status === 200) break; }
+      catch (error) { if (!processAlive()) throw error; }
+      await delay(250);
+    }
+    const patch = await managementRequest('/v0/management/plugins/dot/config', {model_access_enabled:false}, 'PATCH');
+    assert(patch.status === 200, 'pre-restart switch save failed');
+    await waitForSettings({model_access_enabled:false, auth_path:''});
     results.success = true;
     return;
   }
