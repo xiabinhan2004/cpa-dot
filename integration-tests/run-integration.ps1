@@ -3,6 +3,7 @@ param(
   [string]$CpaExe = 'F:\code\CPA-manager\cli-proxy-api.exe',
   [string]$DotDll = (Join-Path $PSScriptRoot '..\target\release\cpa_dot.dll'),
   [string]$NodeExe = '',
+  [switch]$StartDisabledWithoutAccount,
   [ValidateRange(5, 180)][int]$TimeoutSeconds = 45
 )
 
@@ -206,6 +207,12 @@ try {
   $oauthPath = Join-Path $root 'oauth'
   $records = Join-Path $root 'worker-events.jsonl'
   $cpaLog = Join-Path $root 'cpa-stdio.log'
+  $authConfig = if ($StartDisabledWithoutAccount) { '      model_access_enabled: false' } else { @"
+      auth_paths:
+        - $(Json-String $otherAuthPath)
+        - $(Json-String $authPath)
+      auth_index: 1
+"@ }
   $cfg = @"
 config-version: 8
 server:
@@ -242,10 +249,7 @@ plugins:
       priority: 1
       worker_path: $(Json-String $copiedWorker)
       node_path: $(Json-String $NodeExe)
-      auth_paths:
-        - $(Json-String $otherAuthPath)
-        - $(Json-String $authPath)
-      auth_index: 1
+$authConfig
 "@
   Write-Utf8 $configPath $cfg
   $manifest = [ordered]@{
@@ -272,7 +276,9 @@ plugins:
   $pidOwned = [DotIntegrationJob]::Start($jobHandle, $copiedExe, $configPath, (Join-Path $root 'state'), $cpaLog, $environment)
   $nativeStarted = $true
   Write-Host "Started isolated CPA pid=$pidOwned port=$port"
-  & $NodeExe $verifier '--root' $root '--pid' "$pidOwned" '--port' "$port" '--key' $key '--management-key' $managementKey '--timeout' "$TimeoutSeconds" '--log' $cpaLog
+  $verifyArgs = @('--root', $root, '--pid', "$pidOwned", '--port', "$port", '--key', $key, '--management-key', $managementKey, '--timeout', "$TimeoutSeconds", '--log', $cpaLog)
+  if ($StartDisabledWithoutAccount) { $verifyArgs += '--start-disabled-without-account' }
+  & $NodeExe $verifier @verifyArgs
   if ($LASTEXITCODE -ne 0) { throw "Node verifier failed with exit code $LASTEXITCODE" }
   $success = $true
   $reason = 'All assertions passed.'

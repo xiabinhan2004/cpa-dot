@@ -31,8 +31,8 @@ class Option {
   }
 }
 
-function makeFixture({ existingRuntime = false } = {}) {
-  const ids = ['key', 'load', 'clear', 'account', 'accountHint', 'save', 'reload', 'status']
+function makeFixture({ existingRuntime = false, noAccount = false } = {}) {
+  const ids = ['key', 'load', 'clear', 'modelAccess', 'saveAccess', 'account', 'accountHint', 'save', 'reload', 'status']
   const elements = Object.fromEntries(ids.map(id => [id, new Element(id)]))
   const calls = []
   const accounts = [
@@ -40,9 +40,10 @@ function makeFixture({ existingRuntime = false } = {}) {
     { name: 'second.json', path: '/auth/second.json', status: 'active', selectable: true },
     { name: 'disabled.json', path: '/auth/disabled.json', status: 'disabled', selectable: false },
   ]
-  let runtime = { accepting: true, bundled_node_available: true, worker_path: existingRuntime ? '/old/worker.mjs' : '', node_path: existingRuntime ? '/old/node' : 'node', auth_path: '/auth/first.json', request_timeout_secs: 300 }
+  let runtime = { accepting: true, model_access_enabled: true, bundled_node_available: true, worker_path: existingRuntime ? '/old/worker.mjs' : '', node_path: existingRuntime ? '/old/node' : 'node', auth_path: noAccount ? '' : '/auth/first.json', request_timeout_secs: 300 }
   let validated = null
   let failAccounts = false
+  let failPatch = false
   let reloadDelay = 0
   let suppressReload = false
   const json = value => ({ ok: true, status: 200, text: async () => JSON.stringify(value) })
@@ -51,7 +52,7 @@ function makeFixture({ existingRuntime = false } = {}) {
     assert.equal(options.headers.Authorization, 'Bearer fixture-management-key')
     if (url.endsWith('/accounts')) {
       if (failAccounts) return { ok: false, status: 502, text: async () => JSON.stringify({error: 'host unavailable'}) }
-      return json({ accounts })
+      return json({ accounts: noAccount ? [] : accounts })
     }
     if (url.endsWith('/runtime')) {
       if (reloadDelay-- > 0) return { ok: false, status: 404, text: async () => '' }
@@ -64,6 +65,13 @@ function makeFixture({ existingRuntime = false } = {}) {
     if (url.endsWith('/config')) {
       const body = JSON.parse(options.body)
       assert.equal(options.method, 'PATCH')
+      if (failPatch) return { ok: false, status: 500, text: async () => JSON.stringify({error: 'write failed'}) }
+      if (Object.hasOwn(body, 'model_access_enabled')) {
+        assert.deepEqual(Object.keys(body), ['model_access_enabled'])
+        if (!suppressReload) runtime = { ...runtime, model_access_enabled: body.model_access_enabled }
+        reloadDelay = 1
+        return json({ status: 'ok' })
+      }
       assert.equal(body.auth_paths, null)
       assert.equal(body.auth_index, null)
       assert.deepEqual(Object.keys(body).sort(), ['auth_index', 'auth_path', 'auth_paths', 'node_path', 'worker_path'])
@@ -85,7 +93,7 @@ function makeFixture({ existingRuntime = false } = {}) {
   }
   runInNewContext(script, context, { filename: 'management.html' })
   elements.key.value = 'fixture-management-key'
-  return { elements, calls, failAccounts: () => { failAccounts = true }, suppressReload: () => { suppressReload = true } }
+  return { elements, calls, failAccounts: () => { failAccounts = true }, failPatch: () => { failPatch = true }, suppressReload: () => { suppressReload = true } }
 }
 
 test('loads account metadata, validates and saves the selected account, then confirms reload', async () => {
@@ -98,9 +106,68 @@ test('loads account metadata, validates and saves the selected account, then con
   elements.account.value = '/auth/second.json'
   await elements.save.click()
   assert.match(elements.status.textContent, /配置已保存并加载/)
-  assert.deepEqual(calls.map(call => call.url.split('/').pop()), ['accounts', 'runtime', 'validate', 'config', 'runtime', 'runtime'])
+  assert.deepEqual(calls.map(call => call.url.split('/').pop()), ['runtime', 'accounts', 'validate', 'config', 'runtime', 'runtime'])
   await elements.clear.click()
   assert.equal(elements.key.value, '')
+})
+
+test('persists the model switch independently and keeps the selected account', async () => {
+  const { elements, calls } = makeFixture()
+  await elements.load.click()
+  assert.equal(elements.modelAccess.value, 'true')
+  elements.modelAccess.value = 'false'
+  await elements.saveAccess.click()
+  assert.match(elements.status.textContent, /模型访问已关闭并加载/)
+  assert.equal(elements.account.value, '/auth/first.json')
+  assert.deepEqual(JSON.parse(calls.find(call => call.url.endsWith('/config')).body), { model_access_enabled: false })
+  elements.modelAccess.value = 'true'
+  await elements.saveAccess.click()
+  assert.match(elements.status.textContent, /模型访问已开启并加载/)
+  assert.equal(elements.account.value, '/auth/first.json')
+})
+
+test('model switch works without an account or when the account list fails', async () => {
+  const fixture = makeFixture({ noAccount: true })
+  await fixture.elements.load.click()
+  fixture.elements.modelAccess.value = 'false'
+  await fixture.elements.saveAccess.click()
+  assert.match(fixture.elements.status.textContent, /模型访问已关闭并加载/)
+  fixture.failAccounts()
+  await fixture.elements.reload.click()
+  assert.equal(fixture.elements.modelAccess.value, 'false')
+  assert.equal(fixture.elements.saveAccess.disabled, false)
+  fixture.elements.modelAccess.value = 'true'
+  await fixture.elements.saveAccess.click()
+  assert.match(fixture.elements.status.textContent, /模型访问已开启并加载/)
+})
+
+test('saving an account preserves a disabled model switch', async () => {
+  const { elements, calls } = makeFixture()
+  await elements.load.click()
+  elements.modelAccess.value = 'false'
+  await elements.saveAccess.click()
+  elements.account.value = '/auth/second.json'
+  await elements.save.click()
+  const patches = calls.filter(call => call.url.endsWith('/config')).map(call => JSON.parse(call.body))
+  assert.equal(patches[0].model_access_enabled, false)
+  assert.equal(Object.hasOwn(patches[1], 'model_access_enabled'), false)
+  assert.match(elements.status.textContent, /配置已保存并加载/)
+})
+
+test('model switch distinguishes save failure and unconfirmed reload', async () => {
+  const failed = makeFixture()
+  await failed.elements.load.click()
+  failed.failPatch()
+  failed.elements.modelAccess.value = 'false'
+  await failed.elements.saveAccess.click()
+  assert.match(failed.elements.status.textContent, /保存模型开关失败/)
+  assert.equal(failed.elements.saveAccess.disabled, false)
+  const pending = makeFixture()
+  pending.suppressReload()
+  await pending.elements.load.click()
+  pending.elements.modelAccess.value = 'false'
+  await pending.elements.saveAccess.click()
+  assert.match(pending.elements.status.textContent, /尚未确认加载/)
 })
 
 test('account save migrates a legacy external runtime to the bundled runtime', async () => {

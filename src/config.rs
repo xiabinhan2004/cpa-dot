@@ -26,6 +26,7 @@ pub struct Config {
     pub auth_path: String,
     pub auth_paths: Vec<String>,
     pub auth_index: Option<usize>,
+    pub model_access_enabled: bool,
     pub request_timeout_secs: u64,
 }
 
@@ -37,6 +38,7 @@ impl Default for Config {
             auth_path: String::new(),
             auth_paths: Vec::new(),
             auth_index: None,
+            model_access_enabled: true,
             request_timeout_secs: 300,
         }
     }
@@ -63,6 +65,8 @@ struct RawConfig {
     #[serde(default)]
     auth_index: Option<usize>,
     #[serde(default)]
+    model_access_enabled: Option<bool>,
+    #[serde(default)]
     request_timeout_secs: Option<u64>,
     #[serde(default, rename = "enabled")]
     _enabled: Option<bool>,
@@ -83,6 +87,7 @@ impl RawConfig {
         if !worker_path.is_empty() && !Path::new(&worker_path).is_file() {
             return Err("worker_path does not name an existing file".into());
         }
+        let auth_paths_configured = self.auth_path.is_some() || self.auth_paths.is_some();
         let auth_paths = match (self.auth_path, self.auth_paths) {
             (Some(_), Some(_)) => return Err("use either auth_path or auth_paths, not both".into()),
             (Some(AuthPaths::One(path)), None) => vec![path],
@@ -93,10 +98,12 @@ impl RawConfig {
             .into_iter()
             .map(|path| path.trim().to_owned())
             .collect();
-        if auth_paths.is_empty()
-            || auth_paths
-                .iter()
-                .any(|path| path.is_empty() || !Path::new(path).is_absolute())
+        if auth_paths.is_empty() && auth_paths_configured {
+            return Err("auth_path or auth_paths must not be empty".into());
+        }
+        if auth_paths
+            .iter()
+            .any(|path| path.is_empty() || !Path::new(path).is_absolute())
         {
             return Err(
                 "auth_path or auth_paths must contain absolute Codex authentication JSON paths"
@@ -123,13 +130,17 @@ impl RawConfig {
         if !(1..=86_400).contains(&request_timeout_secs) {
             return Err("request_timeout_secs must be between 1 and 86400".into());
         }
-        let auth_path = auth_paths[auth_index.unwrap_or(0)].clone();
+        let auth_path = auth_paths
+            .get(auth_index.unwrap_or(0))
+            .cloned()
+            .unwrap_or_default();
         Ok(Config {
             worker_path,
             node_path,
             auth_path,
             auth_paths,
             auth_index,
+            model_access_enabled: self.model_access_enabled.unwrap_or(true),
             request_timeout_secs,
         })
     }
@@ -142,26 +153,6 @@ pub fn parse(raw_yaml: &[u8]) -> Result<Config, String> {
     }
     let raw: RawConfig = yaml_serde::from_slice(raw_yaml)
         .map_err(|_| "plugin configuration is not valid YAML or has unknown fields")?;
-    if raw.worker_path.trim().is_empty()
-        && raw.auth_path.is_none()
-        && raw.auth_paths.is_none()
-        && raw.auth_index.is_none()
-    {
-        if raw
-            .request_timeout_secs
-            .is_some_and(|n| !(1..=86_400).contains(&n))
-        {
-            return Err("request_timeout_secs must be between 1 and 86400".into());
-        }
-        let mut config = Config::default();
-        if !raw.node_path.trim().is_empty() {
-            config.node_path = raw.node_path.trim().to_owned();
-        }
-        if let Some(timeout) = raw.request_timeout_secs {
-            config.request_timeout_secs = timeout;
-        }
-        return Ok(config);
-    }
     raw.into_config()
 }
 
@@ -219,6 +210,32 @@ mod tests {
         assert!(parse(yaml.as_bytes()).is_err());
         let yaml = format!("{}request_timeout_secs: 1\n", valid_yaml());
         assert_eq!(parse(yaml.as_bytes()).unwrap().request_timeout_secs, 1);
+    }
+
+    #[test]
+    fn model_access_defaults_to_enabled_and_persists_without_an_account() {
+        assert!(parse(b"").unwrap().model_access_enabled);
+        assert!(parse(valid_yaml().as_bytes()).unwrap().model_access_enabled);
+        for enabled in [false, true] {
+            let yaml = format!("model_access_enabled: {enabled}\n");
+            let config = parse(yaml.as_bytes()).unwrap();
+            assert_eq!(config.model_access_enabled, enabled);
+            assert!(config.auth_path.is_empty());
+            let config = parse(format!("{}{yaml}", valid_yaml()).as_bytes()).unwrap();
+            assert_eq!(config.model_access_enabled, enabled);
+        }
+        let worker = std::env::current_exe()
+            .unwrap()
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let config =
+            parse(format!("worker_path: '{worker}'\nmodel_access_enabled: false\n").as_bytes())
+                .unwrap();
+        assert!(!config.model_access_enabled);
+        assert!(config.auth_path.is_empty());
+        assert_eq!(config.worker_path, worker);
+        assert!(parse(b"model_access_enabled: invalid\n").is_err());
     }
 
     #[test]

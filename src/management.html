@@ -21,6 +21,12 @@
 <button id="clear" class="secondary" type="button">清除密钥</button>
 </div>
 <div class="card">
+<label for="modelAccess">Dot 模型访问</label>
+<select id="modelAccess" disabled><option value="true">开启</option><option value="false">关闭</option></select>
+<div class="muted">关闭后隐藏 Dot 模型并停止 Dot 请求，账号配置和管理页面保留。切换会中断正在处理的请求并清除会话状态。</div>
+<button id="saveAccess" type="button" disabled>保存模型开关</button>
+</div>
+<div class="card">
 <label for="account">Codex/ChatGPT 认证账号</label>
 <select id="account" disabled><option value="">请先读取账号</option></select>
 <div id="accountHint" class="muted"></div>
@@ -35,6 +41,8 @@
   const key = document.querySelector('#key');
   const load = document.querySelector('#load');
   const clear = document.querySelector('#clear');
+  const modelAccess = document.querySelector('#modelAccess');
+  const saveAccess = document.querySelector('#saveAccess');
   const account = document.querySelector('#account');
   const accountHint = document.querySelector('#accountHint');
   const save = document.querySelector('#save');
@@ -82,24 +90,56 @@
   async function readAll() {
     if (!key.value.trim()) { setStatus('请输入管理密钥。', 'error'); return; }
     load.disabled = true; reload.disabled = true;
+    accounts = []; current = null; account.disabled = true; save.disabled = true;
+    modelAccess.disabled = true; saveAccess.disabled = true;
     try {
-      const [list, runtime] = await Promise.all([api('/v0/management/plugins/dot/accounts'), api('/v0/management/plugins/dot/runtime')]);
-      accounts = Array.isArray(list.accounts) ? list.accounts : [];
+      const runtime = await api('/v0/management/plugins/dot/runtime');
       current = runtime;
-      renderAccounts();
-      save.disabled = false; reload.disabled = false;
-      setStatus(`已读取 ${accounts.length} 个 Codex 账号。保存后 CPA 会异步重载 Dot 配置。`, 'ok');
+      modelAccess.value = String(runtime.model_access_enabled !== false);
+      try {
+        const list = await api('/v0/management/plugins/dot/accounts');
+        accounts = Array.isArray(list.accounts) ? list.accounts : [];
+        renderAccounts();
+        save.disabled = false;
+        setStatus(`已读取 ${accounts.length} 个 Codex 账号。保存后 CPA 会异步重载 Dot 配置。`, 'ok');
+      } catch (error) {
+        setStatus(`账号读取失败：${error.message}。模型开关仍可使用。`, 'error');
+      }
     } catch (error) {
-      accounts = []; current = null; account.disabled = true; save.disabled = true;
       setStatus(`读取失败：${error.message}`, 'error');
-    } finally { load.disabled = false; reload.disabled = false; }
+    } finally { load.disabled = false; reload.disabled = false; modelAccess.disabled = !current; saveAccess.disabled = !current; }
+  }
+  async function saveModelAccess() {
+    if (!current) { setStatus('请先读取当前配置。', 'error'); return; }
+    const enabled = modelAccess.value === 'true';
+    const alreadyActive = current.accepting && current.model_access_enabled === enabled;
+    saveAccess.disabled = true; save.disabled = true; load.disabled = true; reload.disabled = true; modelAccess.disabled = true;
+    try {
+      await api('/v0/management/plugins/dot/config', {method:'PATCH', body: JSON.stringify({model_access_enabled: enabled})});
+      setStatus('模型开关已写入 CPA，正在等待后台重载。');
+      let applied = false;
+      for (let attempt = 0; attempt < 20; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        try {
+          const state = await api('/v0/management/plugins/dot/runtime');
+          if (state.accepting && state.model_access_enabled === enabled) {
+            current = state; applied = true; break;
+          }
+        } catch { /* CPA may temporarily remove the route during reconfiguration. */ }
+      }
+      setStatus(applied ? (alreadyActive ? '模型开关已保存，当前运行状态一致；本次重载结果尚未单独确认。' : `模型访问已${enabled ? '开启' : '关闭'}并加载。切换会中断请求并清除会话状态。`) : '模型开关已保存，但尚未确认加载；请重新读取运行状态并检查 CPA 日志。', applied ? 'ok' : 'error');
+    } catch (error) {
+      setStatus(`保存模型开关失败：${error.message}`, 'error');
+    } finally {
+      saveAccess.disabled = false; save.disabled = accounts.length === 0; load.disabled = false; reload.disabled = false; modelAccess.disabled = false;
+    }
   }
   async function saveConfig() {
     const authPath = account.value;
     if (!accounts.some(item => item.selectable && item.path === authPath)) {
       setStatus('请选择可用的账号。', 'error'); return;
     }
-    save.disabled = true;
+    save.disabled = true; saveAccess.disabled = true; load.disabled = true; reload.disabled = true;
     try {
       const bundled = current?.bundled_node_available === true;
       const settings = {auth_path: authPath, worker_path: bundled ? '' : current?.worker_path || '', node_path: bundled ? 'node' : current?.node_path || 'node', request_timeout_secs: current?.request_timeout_secs || 300};
@@ -121,10 +161,10 @@
       setStatus(applied ? (alreadyActive ? '配置已保存，运行状态与所选配置一致；本次重载结果尚未单独确认。请另行发送请求验证账号和上游。' : '配置已保存并加载。切换账号会清除 Worker 中的会话状态；请另行发送请求验证账号和上游。') : '配置已保存，但尚未确认加载；请重新读取运行状态并检查 CPA 日志。', applied ? 'ok' : 'error');
     } catch (error) {
       setStatus(`保存失败：${error.message}`, 'error');
-    } finally { save.disabled = false; }
+    } finally { save.disabled = false; saveAccess.disabled = false; load.disabled = false; reload.disabled = false; }
   }
   account.addEventListener('change', () => { accountHint.textContent = account.value ? `将使用：${account.value}` : '当前尚未选择账号。'; });
-  load.addEventListener('click', readAll); reload.addEventListener('click', readAll); save.addEventListener('click', saveConfig);
+  load.addEventListener('click', readAll); reload.addEventListener('click', readAll); save.addEventListener('click', saveConfig); saveAccess.addEventListener('click', saveModelAccess);
   clear.addEventListener('click', () => { key.value = ''; setStatus('已清除密钥。', 'ok'); });
 })();
 </script>

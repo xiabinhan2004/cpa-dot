@@ -2,12 +2,12 @@
 
 `run-container.mjs` runs the original `eceasy/cli-proxy-api:v8.0.16` image with a local fixture-only
 store and upstream. It installs the Linux archive through CPA's store, selects a generated account via
-management APIs and verifies a successful `dot/` request without Node in the image. Linux CI runs this
+management APIs and verifies a successful `dot/` request and model access toggle without Node in the image. Linux CI runs this
 for both release architectures. It requires Docker, host networking and a free local port 24817; it
 creates and removes its own temporary container and fixture files.
 
 ```sh
-node integration-tests/run-container.mjs dist/dot_0.1.6_linux_amd64.zip
+node integration-tests/run-container.mjs dist/dot_0.1.7_linux_amd64.zip
 ```
 
 ## Windows
@@ -22,7 +22,9 @@ management-panel updates, and never touches a running CPA instance.
 registration, `dot/` routing, explicit selection of the second authentication file, IPC framing, chunk
 acknowledgement and unprefixed-model fallthrough without depending on the real worker. It also verifies
 menu registration, management-key access control, account list redaction, invalid settings rejection,
-configuration preservation, asynchronous reload, and execution with the newly selected fixture account.
+configuration preservation, asynchronous reload, model hiding and request rejection while access is disabled,
+re-enabling the models, and execution with the newly selected fixture account. Run it with
+`-StartDisabledWithoutAccount` to check startup with saved disabled access and toggling without an account.
 
 `run-real-worker.ps1` normally stages the checkout's `worker/`; `-BundledRuntime` instead uses the
 runtime embedded in the supplied release DLL and removes Node from the CPA process PATH. It starts a

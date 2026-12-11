@@ -38,7 +38,7 @@ Unprefixed model names are not handled by this plugin; CPA keeps resolving them 
 
 1. Enable CPA's global `plugins.enabled` setting and add the Dot store source shown below. Install Dot
    through CPA's plugin store, or put the platform library in the directory CPA scans, for example
-   `plugins/windows/amd64/dot-v0.1.6.dll`. CPA derives the plugin ID from the filename;
+   `plugins/windows/amd64/dot-v0.1.7.dll`. CPA derives the plugin ID from the filename;
    `dot-v<version>.<ext>` registers as `dot`. A relative `plugins.dir` is resolved against CPA's working
    directory. The built-in official catalogue does not currently include Dot.
 2. Open **Dot 账号设置** from CPA's plugin list, enter the management key, read the account list and
@@ -74,6 +74,7 @@ plugins:
   configs:
     dot:
       enabled: true
+      model_access_enabled: true  # set false to hide and stop Dot models without disabling the UI
       auth_path: "/root/.cli-proxy-api/example.json"
 ```
 
@@ -107,7 +108,13 @@ When the plugin is registered, CPA's plugin list includes **Dot 账号设置**, 
 select a file-backed Codex account, and save. The page validates the account before saving and polls
 the runtime until it matches the saved configuration. If the configuration was already active, a
 match does not confirm a new reload. This does not start the worker or verify the upstream; send a
-request separately.
+request separately. The **Dot 模型访问** control independently persists `model_access_enabled` and
+retains the account selection. Its default is `true`, including for existing configurations. Set it to
+`false` to hide the plugin's registered models and stop requests handled by Dot while retaining this
+management page. It is distinct from CPA's `plugins.configs.dot.enabled`, which disables the plugin and
+its management page. A setting change stops the worker, interrupts active requests, and clears its
+in-memory sessions; CPA applies configuration changes asynchronously. Other plugins or providers may
+still recognize the same model name according to their own routing rules.
 The management key stays in page memory and is cleared on refresh or close. The page may be embedded
 only by a same-origin management panel; open its URL directly for a cross-origin panel. Use HTTPS or a
 trusted local connection when entering the key. The static page is public; its account, validation,

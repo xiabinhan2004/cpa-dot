@@ -171,6 +171,7 @@ pub fn handle(raw: &[u8], current: &config::Config, accepting: bool) -> Vec<u8> 
             200,
             json!({
                 "accepting": accepting,
+                "model_access_enabled": current.model_access_enabled,
                 "bundled_node_available": embedded::bundled_node_available(),
                 "worker_path": current.worker_path,
                 "node_path": current.node_path,

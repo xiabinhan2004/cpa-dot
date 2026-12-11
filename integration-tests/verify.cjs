@@ -17,6 +17,7 @@ const key = argument('key');
 const managementKey = argument('management-key');
 const timeout = Number(argument('timeout')) * 1000;
 const log = argument('log');
+const startDisabledWithoutAccount = process.argv.includes('--start-disabled-without-account');
 const records = path.join(root, 'worker-events.jsonl');
 const output = path.join(root, 'verification.json');
 const models = ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol',
@@ -122,6 +123,45 @@ async function verifyManagement() {
   const config = await managementRequest('/v0/management/plugins/dot/config');
   const savedBefore = JSON.parse(config.body);
   assert(config.status === 200 && savedBefore.auth_paths?.length === 2 && savedBefore.auth_index === 1, 'initial multi-account config missing');
+  assert(initial.model_access_enabled === true, 'existing configuration did not default to enabled model access');
+  const disableModels = async () => {
+    const enabled = false;
+    const patch = await managementRequest('/v0/management/plugins/dot/config', {model_access_enabled: enabled}, 'PATCH');
+    assert(patch.status === 200, `model switch save HTTP ${patch.status}`);
+    await waitForSettings({model_access_enabled: enabled});
+    const persisted = JSON.parse((await managementRequest('/v0/management/plugins/dot/config')).body);
+    assert(persisted.model_access_enabled === enabled && persisted.auth_paths?.length === 2 && persisted.auth_index === 1 && persisted.enabled === true && persisted.priority === 1,
+      'model switch did not preserve account selection and plugin configuration');
+    const end = Date.now() + 15000;
+    while (Date.now() < end) {
+      const response = await request('/v1/models');
+      const ids = JSON.parse(response.body).data?.map(model => model.id) || [];
+      if (enabled ? models.every(model => ids.includes(model)) : models.every(model => !ids.includes(model))) return;
+      await delay(250);
+    }
+    throw new Error(`Dot model visibility did not change to ${enabled}`);
+  };
+  const heldRequest = request('/v1/chat/completions', {model: 'dot/gpt-6.2-sol', stream: false,
+    messages: [{role:'user', content:'fixture-hold'}]});
+  const holdDeadline = Date.now() + 5000;
+  while (!readEvents().some(event => event.type === 'execute' && event.tag === 'fixture-hold')) {
+    assert(Date.now() < holdDeadline, 'held fixture did not reach the worker');
+    await delay(25);
+  }
+  await disableModels();
+  const interrupted = await heldRequest;
+  assert(interrupted.status !== 200, 'in-flight request succeeded after the worker was stopped');
+  const disabledPage = await request('/v0/resource/plugins/dot/settings', undefined, {token: ''});
+  assert(disabledPage.status === 200, 'management page disappeared while model access was disabled');
+  const count = readEvents().filter(event => event.type === 'execute').length;
+  for (const endpoint of ['/v1/chat/completions', '/v1/responses']) {
+    const body = {model: 'dot/gpt-6.2-sol', stream: false};
+    if (endpoint.endsWith('completions')) body.messages = [{role:'user', content:'fixture-disabled'}];
+    else body.input = 'fixture-disabled';
+    const blocked = await request(endpoint, body);
+    assert(blocked.status !== 200, `disabled model request unexpectedly succeeded: ${endpoint}`);
+  }
+  assert(readEvents().filter(event => event.type === 'execute').length === count, 'disabled request reached Dot worker');
   const settings = { worker_path: initial.worker_path, node_path: initial.node_path,
     auth_path: secondary.path, request_timeout_secs: 30 };
   const validate = await managementRequest('/v0/management/plugins/dot/validate', settings, 'POST');
@@ -134,16 +174,27 @@ async function verifyManagement() {
   assert(patch.status === 200, `settings save HTTP ${patch.status}`);
   await waitForSettings(settings);
   const saved = JSON.parse((await managementRequest('/v0/management/plugins/dot/config')).body);
-  assert(saved.auth_path === secondary.path && saved.auth_paths === undefined && saved.auth_index === undefined && saved.enabled === true && saved.priority === 1,
-    'account save did not preserve plugin settings and remove conflicting fields');
+  assert(saved.auth_path === secondary.path && saved.auth_paths === undefined && saved.auth_index === undefined && saved.enabled === true && saved.priority === 1 && saved.model_access_enabled === false,
+    'account save did not preserve disabled model access and remove conflicting fields');
+  const enabledAgain = await managementRequest('/v0/management/plugins/dot/config', {model_access_enabled: true}, 'PATCH');
+  assert(enabledAgain.status === 200, 're-enabling model access failed');
+  await waitForSettings({model_access_enabled: true, auth_path: secondary.path});
+  const modelsDeadline = Date.now() + 15000;
+  while (true) {
+    const response = await request('/v1/models');
+    const ids = JSON.parse(response.body).data?.map(model => model.id) || [];
+    if (models.every(model => ids.includes(model))) break;
+    assert(Date.now() < modelsDeadline, 'Dot models did not reappear after enabling access');
+    await delay(250);
+  }
   const switched = await request('/v1/chat/completions', {model: 'dot/gpt-6.2-sol', stream: false,
     messages: [{role: 'user', content: 'fixture-switch'}]});
   assert(switched.status === 200 && JSON.parse(switched.body).choices?.[0]?.message?.content === 'mock-ok-fixture-switch',
     `request after account switch failed: HTTP ${switched.status}`);
   const switchedEvent = readEvents().find(event => event.type === 'execute' && event.tag === 'fixture-switch');
   assert(switchedEvent?.valid && switchedEvent.credentialValid, 'worker did not receive the newly selected credential');
-  results.management = {menu: true, anonymousPage: true, protectedApi: true, accountSwitch: true, selectedCredentialUsed: true};
-  process.stdout.write('Dot management: menu, access control, validation, account switch and reload verified\n');
+  results.management = {menu: true, anonymousPage: true, protectedApi: true, modelSwitch: true, accountSwitch: true, selectedCredentialUsed: true};
+  process.stdout.write('Dot management: model disable/re-enable, validation, account switch and reload verified\n');
 }
 
 function readEvents() {
@@ -215,7 +266,47 @@ function validateResponse(item, response) {
   }
 }
 
+async function verifyDisabledStartup() {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    assert(processAlive(), 'owned CPA exited during disabled startup');
+    try {
+      if (ownsListener()) {
+        const response = await managementRequest('/v0/management/plugins/dot/runtime');
+        if (response.status === 200) {
+          const state = JSON.parse(response.body);
+          if (state.accepting && state.model_access_enabled === false && state.auth_path === '') break;
+        }
+      }
+    } catch (error) { if (!processAlive()) throw error; }
+    await delay(250);
+  }
+  const initial = await managementRequest('/v0/management/plugins/dot/runtime');
+  assert(initial.status === 200 && JSON.parse(initial.body).model_access_enabled === false && JSON.parse(initial.body).auth_path === '',
+    'disabled startup did not retain empty account and switch state');
+  const page = await request('/v0/resource/plugins/dot/settings', undefined, {token: ''});
+  assert(page.status === 200, 'management page missing after disabled startup');
+  const modelResponse = await request('/v1/models');
+  assert(!JSON.parse(modelResponse.body).data?.some(model => model.id.startsWith('dot/')), 'disabled startup published Dot models');
+  const saved = JSON.parse((await managementRequest('/v0/management/plugins/dot/config')).body);
+  assert(saved.model_access_enabled === false && !saved.auth_path && !saved.auth_paths, 'disabled startup configuration differs');
+  const patch = await managementRequest('/v0/management/plugins/dot/config', {model_access_enabled: true}, 'PATCH');
+  assert(patch.status === 200, 'model switch failed without an account');
+  await waitForSettings({model_access_enabled: true, auth_path: ''});
+  const enabled = JSON.parse((await managementRequest('/v0/management/plugins/dot/config')).body);
+  assert(enabled.model_access_enabled === true && !enabled.auth_path && !enabled.auth_paths, 'switch added an account unexpectedly');
+  const blocked = await request('/v1/chat/completions', {model:'dot/gpt-6.2-sol', messages:[{role:'user',content:'fixture-no-account'}]});
+  assert(blocked.status !== 200 && !readEvents().some(event => event.type === 'execute'), 'request without an account reached the worker');
+  results.disabledStartup = true;
+  process.stdout.write('Disabled startup and account-free model switch verified\n');
+}
+
 async function main() {
+  if (startDisabledWithoutAccount) {
+    await verifyDisabledStartup();
+    results.success = true;
+    return;
+  }
   const deadline = Date.now() + timeout;
   let modelIds;
   while (Date.now() < deadline) {

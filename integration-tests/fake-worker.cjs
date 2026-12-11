@@ -20,7 +20,7 @@ function send(value) {
 
 function fixtureTag(body, protocol) {
   const content = protocol === 'chat' ? body?.messages?.[0]?.content : body?.input;
-  return typeof content === 'string' && /^fixture-(?:(?:chat|responses)-(?:nonstream|stream)|switch)$/.test(content)
+  return typeof content === 'string' && /^fixture-(?:(?:chat|responses)-(?:nonstream|stream)|switch|hold)$/.test(content)
     ? content
     : null;
 }
@@ -76,7 +76,7 @@ function execute(message) {
   const valid = typeof id === 'string' && id.length > 0 && !pending.has(id) &&
     (protocol === 'chat' || protocol === 'responses') && typeof stream === 'boolean' &&
     model === 'gpt-6.2-sol' && (tag === `fixture-${protocol}-${stream ? 'stream' : 'nonstream'}` ||
-      (tag === 'fixture-switch' && protocol === 'chat' && !stream)) &&
+      ((tag === 'fixture-switch' || tag === 'fixture-hold') && protocol === 'chat' && !stream)) &&
     body && typeof body === 'object' && !Array.isArray(body) &&
     body.model === 'gpt-6.2-sol' && body.stream === stream && credentialValid && callbackIdPresent;
   record({ type: 'execute', id, protocol, stream, model, tag, credentialValid, valid, callbackIdPresent });
@@ -84,6 +84,7 @@ function execute(message) {
     send({ type: 'failure', id, status: 500, message: 'invalid integration fixture' });
     return;
   }
+  if (tag === 'fixture-hold') return;
   const chunks = payloads(protocol, stream, model, tag);
   if (!stream) {
     const split = Math.ceil(chunks[0].length / 2);

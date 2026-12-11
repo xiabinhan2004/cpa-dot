@@ -147,6 +147,40 @@ async function main() {
     body: JSON.stringify({ model: 'dot/gpt-6.2-sol', messages: [{ role: 'user', content: 'fixture' }] }) })
   assert.equal(response.choices[0].message.content, 'CONTAINER_OK')
   assert.ok(['Prewarm', 'Attach', 'AddUserMessage'].every(method => events.includes(method)))
+  for (const enabled of [false, true]) {
+    await api(base, '/v0/management/plugins/dot/config', { method: 'PATCH', headers: jsonHeaders, body: JSON.stringify({ model_access_enabled: enabled }) })
+    await waitFor('model switch reload', async () => {
+      const state = await api(base, '/v0/management/plugins/dot/runtime')
+      return state.accepting && state.model_access_enabled === enabled && state.auth_path === account.path
+    })
+    await waitFor('model visibility', async () => {
+      const models = await api(base, '/v1/models', { management: false })
+      return Boolean(models.data?.some(model => model.id === 'dot/gpt-6.2-sol')) === enabled
+    })
+    const saved = await api(base, '/v0/management/plugins/dot/config')
+    assert.equal(saved.model_access_enabled, enabled)
+    assert.equal(saved.auth_path, account.path)
+    if (!enabled) {
+      const priorEvents = events.length
+      const disabled = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: { ...jsonHeaders, Authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({ model: 'dot/gpt-6.2-sol', messages: [{ role: 'user', content: 'disabled' }] }), signal: AbortSignal.timeout(20000) })
+      assert.notEqual(disabled.status, 200)
+      assert.equal(events.length, priorEvents)
+      assert.equal((await fetch(`${base}/v0/resource/plugins/dot/settings`)).status, 200)
+      docker('restart', container)
+      await waitFor('persisted disabled state after CPA restart', async () => {
+        const state = await api(base, '/v0/management/plugins/dot/runtime')
+        return state.accepting && state.model_access_enabled === false && state.auth_path === account.path
+      })
+      await waitFor('models remain hidden after CPA restart', async () => {
+        const models = await api(base, '/v1/models', { management: false })
+        return !models.data?.some(model => model.id === 'dot/gpt-6.2-sol')
+      })
+    }
+  }
+  const resumed = await api(base, '/v1/chat/completions', { management: false, method: 'POST', headers: jsonHeaders,
+    body: JSON.stringify({ model: 'dot/gpt-6.2-sol', messages: [{ role: 'user', content: 'resumed' }] }) })
+  assert.equal(resumed.choices[0].message.content, 'CONTAINER_OK')
   const license = await fetch(`${base}/v0/resource/plugins/dot/licenses`, { signal: AbortSignal.timeout(10000) })
   assert.equal(license.status, 200)
   assert.match(await license.text(), /Node\.js is licensed/)

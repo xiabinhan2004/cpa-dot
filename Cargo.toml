@@ -1,6 +1,6 @@
 [package]
 name = "cpa-dot"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 description = "CLIProxyAPI plugin that serves ChatGPT Dot models from an existing Codex authentication file"
 license = "MIT"

@@ -195,6 +195,7 @@ fn registration() -> Value {
                 { "Name": "auth_path", "Type": "string", "Description": "Absolute path to the selected Codex/ChatGPT authentication JSON file, read on each request." },
                 { "Name": "auth_paths", "Type": "array", "Description": "Optional candidate authentication paths. Use instead of auth_path and set auth_index if there is more than one." },
                 { "Name": "auth_index", "Type": "integer", "Description": "Zero-based index of the selected file in auth_paths; required when multiple files are configured." },
+                { "Name": "model_access_enabled", "Type": "boolean", "Description": "Publish and serve Dot models (default true); the management page remains available when false." },
                 { "Name": "request_timeout_secs", "Type": "integer", "Description": "Timeout for response headers and stream inactivity, in seconds (1-86400; default 300)." }
             ]
         },
@@ -278,6 +279,13 @@ fn begin(plan: &Plan, stream_id: Option<&str>) -> Result<Pending, Vec<u8>> {
         return Err(fail("dot_unavailable", "Dot plugin is stopping", Some(503)));
     }
     let config = &state.config;
+    if !config.model_access_enabled {
+        return Err(fail(
+            "dot_disabled",
+            "Dot model access is disabled",
+            Some(503),
+        ));
+    }
     if config.auth_path.is_empty() {
         return Err(fail(
             "dot_not_configured",
@@ -590,6 +598,30 @@ fn pump(pending: Pending, stream_id: String) -> Result<(), ()> {
     }).map(|_| ()).map_err(|_| ())
 }
 
+fn models_for_access(enabled: bool) -> Value {
+    if enabled {
+        model_list()
+    } else {
+        json!([])
+    }
+}
+
+fn route_for_access(enabled: bool, requested: &str) -> Value {
+    if enabled && config::strip_prefix(requested).is_some() {
+        json!({"Handled": true, "TargetKind": "self", "Reason": "dot_model"})
+    } else {
+        json!({"Handled": false})
+    }
+}
+
+fn model_access_enabled() -> bool {
+    runtime()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .config
+        .model_access_enabled
+}
+
 fn handle(method: &str, request: &[u8]) -> Vec<u8> {
     match method {
         "plugin.register" | "plugin.reconfigure" => reconfigure(request),
@@ -609,20 +641,17 @@ fn handle(method: &str, request: &[u8]) -> Vec<u8> {
             stop_worker();
             ok(json!({}))
         }
-        "model.register" => ok(json!({"Provider": config::PROVIDER, "Models": model_list()})),
-        "model.static" => ok(json!({"Provider": config::PROVIDER, "Models": model_list()})),
-        "model.for_auth" => ok(json!({"Provider": config::PROVIDER, "Models": model_list()})),
+        "model.register" | "model.static" | "model.for_auth" => ok(json!({
+            "Provider": config::PROVIDER,
+            "Models": models_for_access(model_access_enabled())
+        })),
         "model.route" => {
             let parsed: Value = serde_json::from_slice(request).unwrap_or(Value::Null);
             let requested = parsed
                 .get("RequestedModel")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if config::strip_prefix(requested).is_some() {
-                ok(json!({"Handled": true, "TargetKind": "self", "Reason": "dot_model"}))
-            } else {
-                ok(json!({"Handled": false}))
-            }
+            ok(route_for_access(model_access_enabled(), requested))
         }
         "executor.identifier" => ok(json!({"identifier": config::PROVIDER})),
         "executor.count_tokens" => fail(
@@ -803,19 +832,15 @@ mod tests {
     }
 
     #[test]
-    fn route_only_handles_the_dot_prefix() {
-        let routed: Value = serde_json::from_slice(&handle(
-            "model.route",
-            br#"{"RequestedModel":"dot/gpt-6.2-sol"}"#,
-        ))
-        .unwrap();
-        assert_eq!(routed["result"]["Handled"], true);
-        let untouched: Value = serde_json::from_slice(&handle(
-            "model.route",
-            br#"{"RequestedModel":"gpt-6.2-sol"}"#,
-        ))
-        .unwrap();
-        assert_eq!(untouched["result"]["Handled"], false);
+    fn disabled_access_exposes_no_models_and_declines_routes() {
+        assert_eq!(models_for_access(false), json!([]));
+        assert_eq!(
+            models_for_access(true).as_array().unwrap().len(),
+            config::MODELS.len()
+        );
+        assert_eq!(route_for_access(false, "dot/gpt-6.2-sol")["Handled"], false);
+        assert_eq!(route_for_access(true, "dot/gpt-6.2-sol")["Handled"], true);
+        assert_eq!(route_for_access(true, "gpt-6.2-sol")["Handled"], false);
     }
 
     #[test]
@@ -893,6 +918,44 @@ mod tests {
             assert_eq!(state.config.request_timeout_secs, 23);
             assert_eq!(&state.config.auth_path, expected);
         }
+        let disabled = format!("{yaml}auth_index: 1\nmodel_access_enabled: false\n");
+        let response: Value =
+            serde_json::from_slice(&handle("plugin.reconfigure", &request(&disabled))).unwrap();
+        assert_eq!(response["ok"], true);
+        for method in ["model.register", "model.static", "model.for_auth"] {
+            let response: Value = serde_json::from_slice(&handle(method, b"{}")).unwrap();
+            assert_eq!(response["result"]["Models"], json!([]));
+        }
+        let routed: Value = serde_json::from_slice(&handle(
+            "model.route",
+            br#"{"RequestedModel":"dot/gpt-6.2-sol"}"#,
+        ))
+        .unwrap();
+        assert_eq!(routed["result"]["Handled"], false);
+        let blocked = execute("dot/gpt-6.2-sol", "openai", json!({"messages": []}));
+        assert_eq!(blocked["error"]["code"], "dot_disabled");
+        let stream = ExecuteRequest {
+            model: "dot/gpt-6.2-sol".into(),
+            format: "openai".into(),
+            stream: true,
+            payload: Some(STANDARD.encode(br#"{"messages":[]}"#)),
+            host_callback_id: "fixture".into(),
+            stream_id: "stream".into(),
+            ..ExecuteRequest::default()
+        };
+        let blocked: Value = serde_json::from_slice(&execute_stream(stream)).unwrap();
+        assert_eq!(blocked["error"]["code"], "dot_disabled");
+        let response: Value = serde_json::from_slice(&handle(
+            "plugin.reconfigure",
+            &request(&format!("{yaml}auth_index: 1\n")),
+        ))
+        .unwrap();
+        assert_eq!(response["ok"], true);
+        let response: Value = serde_json::from_slice(&handle("model.register", b"{}")).unwrap();
+        assert_eq!(
+            response["result"]["Models"].as_array().unwrap().len(),
+            config::MODELS.len()
+        );
         let response: Value =
             serde_json::from_slice(&handle("plugin.reconfigure", &request(&yaml))).unwrap();
         assert_eq!(response["ok"], false);
