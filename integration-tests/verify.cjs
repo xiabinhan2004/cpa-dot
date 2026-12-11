@@ -14,6 +14,7 @@ const root = argument('root');
 const pid = Number(argument('pid'));
 const port = Number(argument('port'));
 const key = argument('key');
+const managementKey = argument('management-key');
 const timeout = Number(argument('timeout')) * 1000;
 const log = argument('log');
 const records = path.join(root, 'worker-events.jsonl');
@@ -38,12 +39,13 @@ function ownsListener() {
     row[1] === `127.0.0.1:${port}` && row[3] === 'LISTENING' && Number(row[4]) === pid);
 }
 
-function request(endpoint, body) {
+function request(endpoint, body, options = {}) {
   return new Promise((resolve, reject) => {
     const data = body === undefined ? null : JSON.stringify(body);
+    const token = options.token === undefined ? key : options.token;
     const req = http.request({ hostname: '127.0.0.1', port, path: endpoint,
-      method: data === null ? 'GET' : 'POST',
-      headers: { authorization: `Bearer ${key}`, ...(data === null ? {} : {
+      method: options.method || (data === null ? 'GET' : 'POST'),
+      headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(data === null ? {} : {
         'content-type': 'application/json', 'content-length': Buffer.byteLength(data) }) },
       timeout: 15000 }, res => {
       const chunks = [];
@@ -62,6 +64,84 @@ function request(endpoint, body) {
     if (data !== null) req.write(data);
     req.end();
   });
+}
+
+async function managementRequest(endpoint, body, method) {
+  return request(endpoint, body, {token: managementKey, method});
+}
+
+function normalizedPath(value) {
+  return path.normalize(value).toLowerCase();
+}
+
+async function waitForSettings(expected) {
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    assert(processAlive() && ownsListener(), 'CPA stopped while reloading settings');
+    const response = await managementRequest('/v0/management/plugins/dot/runtime');
+    if (response.status === 200) {
+      const runtime = JSON.parse(response.body);
+      if (runtime.accepting && Object.entries(expected).every(([field, value]) => runtime[field] === value)) return runtime;
+    }
+    await delay(250);
+  }
+  throw new Error('Dot settings did not become active');
+}
+
+async function verifyManagement() {
+  const page = await request('/v0/resource/plugins/dot/settings', undefined, {token: ''});
+  assert(page.status === 200 && page.contentType.includes('text/html'), 'unauthenticated static settings page unavailable');
+  assert(page.body.includes('Dot 账号设置') && !page.body.includes('fake-dot-access-token-integration'), 'settings page is not static');
+  const locked = await request('/v0/management/plugins/dot/accounts', undefined, {token: ''});
+  assert(locked.status === 401 || locked.status === 403, `account API did not require a management key: ${locked.status}`);
+  const plugins = await managementRequest('/v0/management/plugins');
+  assert(plugins.status === 200, `plugin list HTTP ${plugins.status}`);
+  const dot = JSON.parse(plugins.body).plugins.find(item => item.id === 'dot');
+  assert(dot?.registered && dot.menus.some(menu => menu.path === '/v0/resource/plugins/dot/settings'), 'Dot management menu not registered');
+  let entries;
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const listed = await managementRequest('/v0/management/plugins/dot/accounts');
+    assert(listed.status === 200, `account list HTTP ${listed.status}`);
+    assert(!listed.body.includes('fake-dot-access-token-integration') && !listed.body.includes('wrong-fixture-token'), 'account list disclosed a token');
+    entries = JSON.parse(listed.body).accounts;
+    if (entries.some(item => item.name === 'auth.json') && entries.some(item => item.name === 'other-auth.json')) break;
+    await delay(250);
+  }
+  const primary = entries.find(item => item.name === 'auth.json');
+  const secondary = entries.find(item => item.name === 'other-auth.json');
+  const disabled = entries.find(item => item.name === 'disabled-auth.json');
+  assert(primary?.selectable && secondary?.selectable && disabled && !disabled.selectable, 'fixture account visibility or enabled state differs');
+  assert(normalizedPath(primary.path) === normalizedPath(path.join(root, 'oauth', 'auth.json')), 'selected primary path differs');
+  const runtimeResponse = await managementRequest('/v0/management/plugins/dot/runtime');
+  assert(runtimeResponse.status === 200, 'Dot runtime unavailable');
+  const initial = JSON.parse(runtimeResponse.body);
+  assert(normalizedPath(initial.auth_path) === normalizedPath(primary.path), 'initial explicit account selection differs');
+  const config = await managementRequest('/v0/management/plugins/dot/config');
+  const savedBefore = JSON.parse(config.body);
+  assert(config.status === 200 && savedBefore.auth_paths?.length === 2 && savedBefore.auth_index === 1, 'initial multi-account config missing');
+  const settings = { worker_path: initial.worker_path, node_path: initial.node_path,
+    auth_path: secondary.path, request_timeout_secs: 30 };
+  const validate = await managementRequest('/v0/management/plugins/dot/validate', settings, 'POST');
+  assert(validate.status === 200 && JSON.parse(validate.body).valid === true, `settings validation HTTP ${validate.status}`);
+  for (const invalid of [{...settings, auth_path: disabled.path}, {...settings, request_timeout_secs: 0}, {...settings, auth_path: path.join(root, 'outside.json')}]) {
+    const response = await managementRequest('/v0/management/plugins/dot/validate', invalid, 'POST');
+    assert(response.status === 400, `invalid settings validation HTTP ${response.status}`);
+  }
+  const patch = await managementRequest('/v0/management/plugins/dot/config', {...settings, auth_paths: null, auth_index: null}, 'PATCH');
+  assert(patch.status === 200, `settings save HTTP ${patch.status}`);
+  await waitForSettings(settings);
+  const saved = JSON.parse((await managementRequest('/v0/management/plugins/dot/config')).body);
+  assert(saved.auth_path === secondary.path && saved.auth_paths === undefined && saved.auth_index === undefined && saved.enabled === true && saved.priority === 1,
+    'account save did not preserve plugin settings and remove conflicting fields');
+  const switched = await request('/v1/chat/completions', {model: 'dot/gpt-6.2-sol', stream: false,
+    messages: [{role: 'user', content: 'fixture-switch'}]});
+  assert(switched.status === 200 && JSON.parse(switched.body).choices?.[0]?.message?.content === 'mock-ok-fixture-switch',
+    `request after account switch failed: HTTP ${switched.status}`);
+  const switchedEvent = readEvents().find(event => event.type === 'execute' && event.tag === 'fixture-switch');
+  assert(switchedEvent?.valid && switchedEvent.credentialValid, 'worker did not receive the newly selected credential');
+  results.management = {menu: true, anonymousPage: true, protectedApi: true, accountSwitch: true, selectedCredentialUsed: true};
+  process.stdout.write('Dot management: menu, access control, validation, account switch and reload verified\n');
 }
 
 function readEvents() {
@@ -205,6 +285,7 @@ async function main() {
   }
   verifyEvents(readEvents(), cases);
   assert(failures.length === 0, failures.join('; '));
+  await verifyManagement();
   results.success = true;
 }
 

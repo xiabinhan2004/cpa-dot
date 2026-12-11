@@ -46,6 +46,7 @@ export function makeHostFetch({ call, callbackId, signal: requestSignal }) {
     let streamId = ""
     let finished = false
     let abortListener = null
+    let controller = null
     const cleanupCall = (method, request) => {
       call(method, { host_callback_id: callbackId, ...request }, { detached: true }).catch(() => {})
     }
@@ -64,7 +65,10 @@ export function makeHostFetch({ call, callbackId, signal: requestSignal }) {
       close(true)
       throw abortError()
     }
-    abortListener = () => close(true)
+    abortListener = () => {
+      close(true)
+      if (controller) controller.error(abortError())
+    }
     signal.addEventListener("abort", abortListener, { once: true })
 
     let response
@@ -97,24 +101,36 @@ export function makeHostFetch({ call, callbackId, signal: requestSignal }) {
         return new Response(null, { status, headers: responseHeaders })
       }
 
+      // A host read blocks until the upstream produces data, so it must not be
+      // issued before the caller reads. CPA serves host callbacks from one pool
+      // and a speculative read there starves the concurrent AddUserMessage call.
+      let reading = null
       const stream = new ReadableStream({
-        async pull(controller) {
-          try {
-            const result = await call("host.http.stream_read", {
-              host_callback_id: callbackId,
-              stream_id: streamId,
-            }, { signal })
-            if (finished) throw abortError()
+        start(c) {
+          controller = c
+        },
+        pull() {
+          if (reading) return reading
+          if (finished) return undefined
+          reading = call("host.http.stream_read", {
+            host_callback_id: callbackId,
+            stream_id: streamId,
+          }, { signal }).then((result) => {
+            reading = null
+            if (finished) return
             if (result?.error) throw new Error("Host stream failed")
             if (result?.payload) controller.enqueue(decodeBase64(result.payload))
             if (result?.done) {
               close(false)
               controller.close()
             }
-          } catch (error) {
+          }).catch((error) => {
+            reading = null
+            if (finished) return
             close(true)
             controller.error(error?.name === "AbortError" ? abortError() : new Error("Host stream failed"))
-          }
+          })
+          return reading
         },
         cancel() {
           close(true)

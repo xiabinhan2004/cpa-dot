@@ -191,13 +191,16 @@ try {
   Copy-Item -LiteralPath $CpaExe -Destination $copiedExe
   Copy-Item -LiteralPath $DotDll -Destination $copiedDll
   Copy-Item -LiteralPath $worker -Destination $copiedWorker
-  $authPath = Join-Path $root 'fixture\auth.json'
-  $otherAuthPath = Join-Path $root 'fixture\other-auth.json'
-  Write-Utf8 $otherAuthPath '{"access_token":"wrong-fixture-token","account_id":"wrong-fixture-account"}'
-  Write-Utf8 $authPath '{"access_token":"fake-dot-access-token-integration","account_id":"fake-dot-account-integration"}'
+  $authPath = Join-Path $root 'oauth\auth.json'
+  $otherAuthPath = Join-Path $root 'oauth\other-auth.json'
+  $disabledAuthPath = Join-Path $root 'oauth\disabled-auth.json'
+  Write-Utf8 $otherAuthPath '{"type":"codex","email":"secondary@example.test","access_token":"wrong-fixture-token","account_id":"wrong-fixture-account"}'
+  Write-Utf8 $authPath '{"type":"codex","email":"primary@example.test","access_token":"fake-dot-access-token-integration","account_id":"fake-dot-account-integration"}'
+  Write-Utf8 $disabledAuthPath '{"type":"codex","email":"disabled@example.test","disabled":true,"access_token":"disabled-fixture-token"}'
 
   $port = Reserve-Port
   $key = 'fixture-cpa-' + [Guid]::NewGuid().ToString('N')
+  $managementKey = 'fixture-management-' + [Guid]::NewGuid().ToString('N')
   $configPath = Join-Path $root 'config.yaml'
   $pluginPath = Join-Path $root 'plugins'
   $oauthPath = Join-Path $root 'oauth'
@@ -211,7 +214,7 @@ server:
   discovery:
     enabled: false
 management:
-  secret-key: ""
+  secret-key: $(Json-String $managementKey)
   disable-control-panel: true
   disable-auto-update-panel: true
 access:
@@ -269,7 +272,7 @@ plugins:
   $pidOwned = [DotIntegrationJob]::Start($jobHandle, $copiedExe, $configPath, (Join-Path $root 'state'), $cpaLog, $environment)
   $nativeStarted = $true
   Write-Host "Started isolated CPA pid=$pidOwned port=$port"
-  & $NodeExe $verifier '--root' $root '--pid' "$pidOwned" '--port' "$port" '--key' $key '--timeout' "$TimeoutSeconds" '--log' $cpaLog
+  & $NodeExe $verifier '--root' $root '--pid' "$pidOwned" '--port' "$port" '--key' $key '--management-key' $managementKey '--timeout' "$TimeoutSeconds" '--log' $cpaLog
   if ($LASTEXITCODE -ne 0) { throw "Node verifier failed with exit code $LASTEXITCODE" }
   $success = $true
   $reason = 'All assertions passed.'

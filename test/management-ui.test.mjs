@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import test from 'node:test'
+import { runInNewContext } from 'node:vm'
+
+const html = await readFile(new URL('../src/management.html', import.meta.url), 'utf8')
+const script = html.match(/<script>\s*([\s\S]*?)\s*<\/script>/)?.[1]
+assert.ok(script)
+
+class Element {
+  constructor(id) {
+    this.id = id
+    this.value = ''
+    this.disabled = false
+    this.textContent = ''
+    this.className = ''
+    this.options = []
+    this.handlers = new Map()
+  }
+  addEventListener(name, handler) { this.handlers.set(name, handler) }
+  replaceChildren() { this.options = []; this.value = '' }
+  add(option) { this.options.push(option) }
+  async click() { await this.handlers.get('click')?.({ target: this }) }
+}
+
+class Option {
+  constructor(text, value) {
+    this.text = text
+    this.value = value
+    this.disabled = false
+  }
+}
+
+function makeFixture() {
+  const ids = ['key', 'load', 'clear', 'account', 'accountHint', 'worker', 'node', 'timeout', 'save', 'reload', 'status']
+  const elements = Object.fromEntries(ids.map(id => [id, new Element(id)]))
+  const calls = []
+  const accounts = [
+    { name: 'first.json', label: '<img src=x>', path: '/auth/first.json', status: 'active', selectable: true },
+    { name: 'second.json', path: '/auth/second.json', status: 'active', selectable: true },
+    { name: 'disabled.json', path: '/auth/disabled.json', status: 'disabled', selectable: false },
+  ]
+  let runtime = { accepting: true, worker_path: '/worker/index.mjs', node_path: 'node', auth_path: '/auth/first.json', request_timeout_secs: 300 }
+  let validated = null
+  let failAccounts = false
+  let reloadDelay = 0
+  let suppressReload = false
+  const json = value => ({ ok: true, status: 200, text: async () => JSON.stringify(value) })
+  async function fetch(url, options) {
+    calls.push({ url, ...options })
+    assert.equal(options.headers.Authorization, 'Bearer fixture-management-key')
+    if (url.endsWith('/accounts')) {
+      if (failAccounts) return { ok: false, status: 502, text: async () => JSON.stringify({error: 'host unavailable'}) }
+      return json({ accounts })
+    }
+    if (url.endsWith('/runtime')) {
+      if (reloadDelay-- > 0) return { ok: false, status: 404, text: async () => '' }
+      return json(runtime)
+    }
+    if (url.endsWith('/validate')) {
+      validated = JSON.parse(options.body)
+      return json({ valid: true })
+    }
+    if (url.endsWith('/config')) {
+      const body = JSON.parse(options.body)
+      assert.equal(options.method, 'PATCH')
+      assert.equal(body.auth_paths, null)
+      assert.equal(body.auth_index, null)
+      assert.deepEqual(Object.fromEntries(Object.keys(validated).map(key => [key, body[key]])), validated)
+      if (!suppressReload) runtime = { ...runtime, ...validated }
+      reloadDelay = 1
+      return json({ status: 'ok' })
+    }
+    throw new Error(`unexpected request ${url}`)
+  }
+  const context = {
+    document: { querySelector: selector => elements[selector.slice(1)] },
+    fetch,
+    Option,
+    setTimeout: callback => { callback(); return 1 },
+    console,
+  }
+  runInNewContext(script, context, { filename: 'management.html' })
+  elements.key.value = 'fixture-management-key'
+  return { elements, calls, failAccounts: () => { failAccounts = true }, suppressReload: () => { suppressReload = true } }
+}
+
+test('loads account metadata, validates and saves the selected account, then confirms reload', async () => {
+  const { elements, calls } = makeFixture()
+  await elements.load.click()
+  assert.equal(elements.account.value, '/auth/first.json')
+  assert.equal(elements.account.options.length, 4)
+  assert.equal(elements.account.options[3].disabled, true)
+  assert.match(elements.account.options[1].text, /<img src=x>/)
+  elements.account.value = '/auth/second.json'
+  elements.timeout.value = '42'
+  await elements.save.click()
+  assert.match(elements.status.textContent, /配置已保存并加载/)
+  assert.deepEqual(calls.map(call => call.url.split('/').pop()), ['accounts', 'runtime', 'validate', 'config', 'runtime', 'runtime'])
+  await elements.clear.click()
+  assert.equal(elements.key.value, '')
+})
+
+test('reports matching runtime without claiming that an unchanged configuration reloaded', async () => {
+  const fixture = makeFixture()
+  fixture.suppressReload()
+  await fixture.elements.load.click()
+  await fixture.elements.save.click()
+  assert.match(fixture.elements.status.textContent, /运行状态与所选配置一致/)
+  assert.match(fixture.elements.status.textContent, /本次重载结果尚未单独确认/)
+  assert.doesNotMatch(fixture.elements.status.textContent, /配置已保存并加载/)
+})
+
+test('requires a selectable account and valid timeout before making a save request', async () => {
+  const { elements, calls } = makeFixture()
+  await elements.load.click()
+  elements.account.value = '/auth/disabled.json'
+  await elements.save.click()
+  assert.equal(calls.length, 2)
+  assert.match(elements.status.textContent, /请选择账号/)
+  elements.account.value = '/auth/second.json'
+  elements.timeout.value = '0'
+  await elements.save.click()
+  assert.equal(calls.length, 2)
+})
+
+test('reports when the saved configuration is not observed as loaded', async () => {
+  const fixture = makeFixture()
+  fixture.suppressReload()
+  await fixture.elements.load.click()
+  fixture.elements.account.value = '/auth/second.json'
+  await fixture.elements.save.click()
+  assert.match(fixture.elements.status.textContent, /尚未确认加载/)
+})
+
+test('disables save after account list retrieval fails', async () => {
+  const fixture = makeFixture()
+  await fixture.elements.load.click()
+  assert.equal(fixture.elements.save.disabled, false)
+  fixture.failAccounts()
+  await fixture.elements.reload.click()
+  assert.equal(fixture.elements.save.disabled, true)
+  assert.equal(fixture.elements.account.disabled, true)
+  assert.match(fixture.elements.status.textContent, /读取失败/)
+})

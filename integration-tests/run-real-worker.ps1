@@ -47,10 +47,10 @@ try {
   foreach ($file in @('index.mjs', 'host-fetch.mjs', 'adapt.mjs', 'dot-client.mjs', 'request.mjs', 'response.mjs', 'session.mjs', 'image.mjs')) {
     Copy-Item -LiteralPath (Join-Path $repoRoot "worker\$file") -Destination (Join-Path $root "worker\$file")
   }
-  $authPath = Join-Path $root 'fixture\auth.json'
-  $otherAuthPath = Join-Path $root 'fixture\other-auth.json'
-  Write-Utf8 $otherAuthPath '{"access_token":"wrong-real-worker-token","account_id":"wrong-real-worker-account"}'
-  Write-Utf8 $authPath '{"access_token":"fixture-real-worker-token","account_id":"fixture-real-account"}'
+  $authPath = Join-Path $root 'oauth\auth.json'
+  $otherAuthPath = Join-Path $root 'oauth\other-auth.json'
+  Write-Utf8 $otherAuthPath '{"type":"codex","email":"secondary@example.test","access_token":"wrong-real-worker-token","account_id":"wrong-real-worker-account"}'
+  Write-Utf8 $authPath '{"type":"codex","email":"primary@example.test","access_token":"fixture-real-worker-token","account_id":"fixture-real-account"}'
 
   $upstreamPort = Reserve-Port
   $upstreamRecord = Join-Path $root 'upstream-events.jsonl'
@@ -68,6 +68,7 @@ try {
 
   $port = Reserve-Port
   $key = 'fixture-cpa-' + [Guid]::NewGuid().ToString('N')
+  $managementKey = 'fixture-management-' + [Guid]::NewGuid().ToString('N')
   $configPath = Join-Path $root 'config.yaml'
   $cpaLog = Join-Path $root 'cpa-stdio.log'
   $forward = { param($p) $p.Replace('\', '/') }
@@ -79,7 +80,7 @@ server:
   discovery:
     enabled: false
 management:
-  secret-key: ""
+  secret-key: "$managementKey"
   disable-control-panel: true
   disable-auto-update-panel: true
 access:
@@ -177,14 +178,59 @@ plugins:
   foreach ($expected in @('"method":"Prewarm"', '"method":"Attach"', '"method":"AddUserMessage"', '"method":"Image"')) {
     if (-not ($events | Select-String -SimpleMatch $expected)) { throw "upstream did not receive $expected" }
   }
+
+  $managementHeaders = @{ Authorization = "Bearer $managementKey" }
+  $accounts = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v0/management/plugins/dot/accounts" -Headers $managementHeaders -TimeoutSec 20
+  $other = @($accounts.accounts | Where-Object { $_.name -eq 'other-auth.json' -and $_.selectable })
+  if ($other.Count -ne 1) { throw 'Secondary fixture account is not available in the management list' }
+  $settings = @{ worker_path = (& $forward (Join-Path $root 'worker/index.mjs')); node_path = (& $forward $NodeExe); auth_path = $other[0].path; request_timeout_secs = 30 }
+  $validation = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v0/management/plugins/dot/validate" -Method POST -Headers $managementHeaders `
+    -ContentType 'application/json' -Body ($settings | ConvertTo-Json -Compress) -TimeoutSec 20
+  if (-not $validation.valid) { throw 'Secondary fixture account validation failed' }
+  $patch = @{ worker_path = $settings.worker_path; node_path = $settings.node_path; auth_path = $settings.auth_path; request_timeout_secs = 30; auth_paths = $null; auth_index = $null }
+  $saved = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v0/management/plugins/dot/config" -Method PATCH -Headers $managementHeaders `
+    -ContentType 'application/json' -Body ($patch | ConvertTo-Json -Compress) -TimeoutSec 20
+  if ($saved.status -ne 'ok') { throw 'Secondary fixture account save failed' }
+  $reloaded = $false
+  $reloadDeadline = (Get-Date).AddSeconds(15)
+  while ((Get-Date) -lt $reloadDeadline) {
+    try {
+      $runtime = Invoke-RestMethod -Uri "http://127.0.0.1:$port/v0/management/plugins/dot/runtime" -Headers $managementHeaders -TimeoutSec 3
+      if ($runtime.accepting -and $runtime.auth_path -eq $settings.auth_path -and $runtime.worker_path -eq $settings.worker_path) { $reloaded = $true; break }
+    } catch { }
+    Start-Sleep -Milliseconds 250
+  }
+  if (-not $reloaded) { throw 'Secondary fixture account did not become active' }
+  $afterCount = $events.Count
+  $after = Invoke-WebRequest -Uri "http://127.0.0.1:$port/v1/chat/completions" -Method POST -Headers $headers `
+    -ContentType 'application/json' -Body $chatBody -TimeoutSec 40 -UseBasicParsing
+  if ($after.StatusCode -ne 200 -or ($after.Content | ConvertFrom-Json).choices[0].message.content -ne 'UPSTREAM_OK') { throw 'Chat failed after account switch' }
+  $afterEvents = @(Get-Content $upstreamRecord | Select-Object -Skip $afterCount)
+  if ($afterEvents.Count -eq 0 -or @($afterEvents | ForEach-Object { (($_ | ConvertFrom-Json).credential) } | Where-Object { $_ -ne 'other' }).Count -gt 0) {
+    throw 'Upstream did not receive the newly selected fixture credential'
+  }
+  Write-Host 'Real worker account switch reached upstream with the selected fixture credential'
   $success = $true
-  $reason = 'Real worker served chat, Responses streaming, and image requests through the isolated CPA process.'
+  $reason = 'Real worker served chat, Responses streaming, and image requests, then switched credentials through management.'
 } catch {
   $reason = $_.Exception.Message
   Write-Host "Real-worker integration failure: $reason"
 } finally {
-  if ($cpaProc -and -not $cpaProc.HasExited) { try { $cpaProc.Kill($true) } catch { } }
-  if ($upstreamProc -and -not $upstreamProc.HasExited) { try { $upstreamProc.Kill() } catch { } }
+  if ($cpaProc -and -not $cpaProc.HasExited) {
+    try {
+      $owned = Get-CimInstance Win32_Process -Filter "ProcessId=$($cpaProc.Id)"
+      $expected = Join-Path $root 'cli-proxy-api.exe'
+      if ($owned -and $owned.ExecutablePath -eq $expected) {
+        & taskkill.exe /PID $cpaProc.Id /T /F | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to stop isolated CPA process tree' }
+        $cpaProc.WaitForExit()
+      } elseif ($owned) { throw 'Isolated CPA process identity changed during cleanup' }
+    } catch { $success = $false; $reason = 'CPA cleanup failed: ' + $_.Exception.Message }
+  }
+  if ($upstreamProc -and -not $upstreamProc.HasExited) {
+    try { $upstreamProc.Kill(); $upstreamProc.WaitForExit() }
+    catch { $success = $false; $reason = 'Upstream cleanup failed: ' + $_.Exception.Message }
+  }
   if (Test-Path -LiteralPath $root -PathType Container) {
     Write-Utf8 (Join-Path $root 'harness-result.json') (([ordered]@{ success = $success; reason = $reason }) | ConvertTo-Json -Compress)
     Write-Host "Evidence retained: $root"

@@ -3,6 +3,7 @@
 mod config;
 mod credential;
 mod host;
+mod management;
 mod worker;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -198,6 +199,7 @@ fn registration() -> Value {
         },
         "capabilities": {
             "model_registrar": true,
+            "management_api": true,
             "model_router": true,
             "executor": true,
             "executor_model_scope": "static",
@@ -588,6 +590,14 @@ fn pump(pending: Pending, stream_id: String) -> Result<(), ()> {
 fn handle(method: &str, request: &[u8]) -> Vec<u8> {
     match method {
         "plugin.register" | "plugin.reconfigure" => reconfigure(request),
+        "management.register" => ok(management::registration()),
+        "management.handle" => {
+            let (config, accepting) = {
+                let state = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                (state.config.clone(), state.accepting)
+            };
+            management::handle(request, &config, accepting)
+        }
         "plugin.quiesce" => {
             stop_worker();
             ok(json!({}))
@@ -773,6 +783,7 @@ mod tests {
             json!(["openai", "openai-response", "claude"])
         );
         assert_eq!(caps["model_registrar"], true);
+        assert_eq!(caps["management_api"], true);
         assert!(value["metadata"]["ConfigFields"]
             .as_array()
             .unwrap()

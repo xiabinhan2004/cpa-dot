@@ -154,12 +154,31 @@ pub fn parse(raw_yaml: &[u8]) -> Result<Config, String> {
             return Err("request_timeout_secs must be between 1 and 86400".into());
         }
         let mut config = Config::default();
+        if !raw.node_path.trim().is_empty() {
+            config.node_path = raw.node_path.trim().to_owned();
+        }
         if let Some(timeout) = raw.request_timeout_secs {
             config.request_timeout_secs = timeout;
         }
         return Ok(config);
     }
     raw.into_config()
+}
+
+pub fn validate_selection(
+    worker_path: &str,
+    node_path: &str,
+    auth_path: &str,
+    request_timeout_secs: u64,
+) -> Result<Config, String> {
+    RawConfig {
+        worker_path: worker_path.to_owned(),
+        node_path: node_path.to_owned(),
+        auth_path: Some(AuthPaths::One(auth_path.to_owned())),
+        request_timeout_secs: Some(request_timeout_secs),
+        ..RawConfig::default()
+    }
+    .into_config()
 }
 
 pub fn strip_prefix(model: &str) -> Option<&str> {
@@ -267,6 +286,10 @@ mod tests {
         assert_eq!(
             parse(b"enabled: true\npriority: 0\n").unwrap(),
             Config::default()
+        );
+        assert_eq!(
+            parse(b"node_path: custom-node\n").unwrap().node_path,
+            "custom-node"
         );
     }
 

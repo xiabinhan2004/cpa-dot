@@ -35,7 +35,7 @@ Unprefixed model names are not handled by this plugin; CPA keeps resolving them 
 ## Install
 
 1. Put the platform library in the plugin directory CPA scans, for example
-   `plugins/windows/amd64/dot-v0.1.4.dll`. CPA derives the plugin ID from the file name, so a file
+   `plugins/windows/amd64/dot-v0.1.5.dll`. CPA derives the plugin ID from the file name, so a file
    named `dot-v<version>.<ext>` registers as plugin `dot`, while `cpa_dot.dll` would register as
    `cpa_dot`. Only `<plugins.dir>/<goos>/<goarch>/` and `<plugins.dir>/` are scanned, and a relative
    `plugins.dir` is resolved against the CPA working directory.
@@ -76,6 +76,29 @@ remains compatible without `auth_index`. To switch accounts, change the index (o
 and reconfigure CPA; the worker restarts, so its in-memory conversation state is discarded. The
 plugin never falls back to another file or refreshes the selected credential. Existing multi-file
 configurations from 0.1.3 must add `auth_index` before upgrading.
+
+### Management menu
+
+When the plugin is registered, CPA's plugin list includes **Dot 账号设置**, linking to
+`/v0/resource/plugins/dot/settings`. Open it, enter the CPA management key, load the account list,
+select a file-backed Codex account, and set the worker path, Node executable, and timeout. The page
+validates the account and settings before saving, and polls the runtime until it matches the saved
+configuration. If the configuration was already active, a match does not confirm a new reload. This
+does not start the worker or verify the upstream; send a request separately.
+The management key stays in page memory and is cleared on refresh or close. The page may be embedded
+only by a same-origin management panel; open its URL directly for a cross-origin panel. Use HTTPS or a
+trusted local connection when entering the key. The static page is public; its account, validation,
+runtime, and configuration APIs require the CPA
+management key. Account details are read from the host list and exclude credential tokens.
+
+Saving selects one `auth_path` and removes any previous `auth_paths` and `auth_index`; unrelated
+settings such as `enabled`, `priority`, and store metadata are preserved. CPA writes the configuration
+and reloads it asynchronously. Changing it restarts the worker, interrupting active requests and
+clearing in-memory conversation state. Validation and saving are separate operations, so a concurrent
+configuration or filesystem change can still cause reload to fail. If the page reports that activation
+was not confirmed, inspect CPA logs and correct the configuration through CPA's plugin config editor.
+Only accounts with an available backing file can be selected here; direct file paths can still be
+configured manually as shown above. This feature does not add account refresh or automatic failover.
 
 Then request a model with its prefix:
 

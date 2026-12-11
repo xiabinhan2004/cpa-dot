@@ -25,6 +25,7 @@ const LATE_CALL_LIMIT = 1024
 const LATE_CALL_TTL_MS = 30_000
 const ALLOWED_PROTOCOLS = new Set(["chat", "responses", "anthropic"])
 const LIFECYCLE_NOTIFICATIONS = new Set([
+  "threadStatusChanged", "rawResponseItemCompleted", "turnModerationMetadata",
   "turnStarted", "itemStarted", "itemCompleted", "itemReasoningSummaryPartAdded", "modelRerouted",
 ])
 let nextCall = 0

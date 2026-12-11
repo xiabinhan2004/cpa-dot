@@ -34,7 +34,7 @@ const server = http.createServer((req, res) => {
     const authorization = req.headers.authorization;
     const credential = authorization === 'Bearer fixture-real-worker-token' ? 'selected'
       : authorization === 'Bearer wrong-real-worker-token' ? 'other' : 'invalid';
-    if (credential !== 'selected') {
+    if (credential === 'invalid') {
       note({ method: 'InvalidCredential', credential });
       res.writeHead(401).end();
       return;

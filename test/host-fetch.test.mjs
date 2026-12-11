@@ -60,6 +60,65 @@ test("body cancellation closes stream and cancels operation exactly once", async
   assert.equal(host.calls.filter((x) => x.method === "host.http.stream_read").length, 0)
 })
 
+// A host read blocks until upstream data arrives, and CPA serves host callbacks from a
+// shared pool, so an unrequested read starves the transport call that follows Attach.
+test("stream reads start only after the caller reads the body", async () => {
+  const host = hostFixture({ read: [{ payload: Buffer.from("x").toString("base64"), done: true }] })
+  const response = await host.fetch(URL)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(host.calls.filter((x) => x.method === "host.http.stream_read").length, 0)
+  assert.equal(await response.text(), "x")
+  assert.equal(host.calls.filter((x) => x.method === "host.http.stream_read").length, 1)
+})
+
+test("aborting after response headers rejects a later body read", async () => {
+  const controller = new AbortController()
+  const host = hostFixture()
+  const fetch = makeHostFetch({ call: async (method, request) => {
+    host.calls.push({ method, request })
+    if (method === "host.http.operation_open") return { operation_id: "op" }
+    if (method === "host.http.do_stream") return { status_code: 200, headers: {}, stream_id: "stream" }
+    return {}
+  }, callbackId: "cb", signal: controller.signal })
+  const response = await fetch(URL)
+  controller.abort()
+  await assert.rejects(response.text(), { name: "AbortError" })
+  assert.equal(host.calls.filter((x) => x.method === "host.http.stream_read").length, 0)
+  assert.equal(host.calls.filter((x) => x.method === "host.http.stream_close").length, 1)
+  assert.equal(host.calls.filter((x) => x.method === "host.http.cancel").length, 1)
+})
+
+test("aborting an active read rejects even if the host completes later", async () => {
+  for (const fail of [false, true]) {
+    const controller = new AbortController()
+    const methods = []
+    let settleRead
+    let started
+    const readStarted = new Promise((resolve) => { started = resolve })
+    const call = (method) => {
+      methods.push(method)
+      if (method === "host.http.operation_open") return Promise.resolve({ operation_id: "op" })
+      if (method === "host.http.do_stream") return Promise.resolve({ status_code: 200, headers: {}, stream_id: "stream" })
+      if (method === "host.http.stream_read") return new Promise((resolve, reject) => {
+        settleRead = () => fail ? reject(new Error("late host error")) : resolve({ payload: "eA==", done: true })
+        started()
+      })
+      return Promise.resolve({})
+    }
+    const fetch = makeHostFetch({ call, callbackId: "cb", signal: controller.signal })
+    const response = await fetch(URL)
+    const result = response.text()
+    const rejected = assert.rejects(result, { name: "AbortError" })
+    await readStarted
+    controller.abort()
+    await rejected
+    settleRead()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(methods.filter((method) => method === "host.http.stream_close").length, 1)
+    assert.equal(methods.filter((method) => method === "host.http.cancel").length, 1)
+  }
+})
+
 test("HTTP no-body status closes host stream", async () => {
   const host = hostFixture({ response: { status_code: 204, headers: {}, stream_id: "stream" } })
   const response = await host.fetch(URL)

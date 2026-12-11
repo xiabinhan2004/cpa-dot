@@ -3,6 +3,7 @@
 /package/
 /node_modules/
 /local-test/
+/.local-test/
 .env
 .env.*
 *.log

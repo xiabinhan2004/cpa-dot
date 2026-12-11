@@ -205,11 +205,14 @@ test("normal lifecycle notifications and string usage complete through the worke
     const notify = (name, params) => ({ result: { notification: { [name]: { params } } } })
     const turn = { threadId: thread, turnId: "turn-1" }
     return [
+      notify("threadStatusChanged", { threadId: thread, status: { type: "active" } }),
       notify("turnStarted", { threadId: thread, turn: { id: "turn-1" } }),
       notify("itemStarted", { ...turn, item: { reasoning: { id: "r" } } }),
       notify("itemReasoningSummaryPartAdded", { ...turn, itemId: "r", summaryIndex: 0 }),
       notify("itemCompleted", { ...turn, item: { reasoning: { id: "r" } } }),
       notify("modelRerouted", { ...turn, fromModel: "model-a", toModel: "model-b" }),
+      notify("rawResponseItemCompleted", { ...turn, item: {} }),
+      notify("turnModerationMetadata", { ...turn, metadata: {} }),
       notify("itemAgentMessageDelta", { ...turn, itemId: "msg-1", delta: "PONG" }),
       notify("threadTokenUsageUpdated", { ...turn, tokenUsage: { last: { inputTokens: "12", outputTokens: "3", totalTokens: "15" } } }),
       notify("turnCompleted", { threadId: thread, turn: { id: "turn-1", status: "TURN_STATUS_COMPLETED" } }),

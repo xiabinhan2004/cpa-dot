@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dot 账号设置</title>
+<style>
+:root{color-scheme:light dark;font:14px system-ui,-apple-system,"Segoe UI",sans-serif}body{margin:0;padding:24px;line-height:1.5;background:#fff;color:#1f2937}main{max-width:760px;margin:auto}h1{margin:0 0 8px;font-size:24px}p{color:#667085}.card{border:1px solid #d0d5dd;border-radius:12px;padding:18px;margin:16px 0}label{display:block;font-weight:600;margin:14px 0 6px}input,select{box-sizing:border-box;width:100%;padding:9px 10px;border:1px solid #98a2b3;border-radius:7px;background:inherit;color:inherit}button{margin:14px 8px 0 0;padding:9px 14px;border:0;border-radius:7px;background:#175cd3;color:#fff;cursor:pointer}button.secondary{background:#667085}button:disabled{opacity:.55;cursor:default}.row{display:grid;grid-template-columns:1fr 1fr;gap:14px}.muted{font-size:12px;color:#667085}.status{padding:10px;border-radius:7px;background:#f2f4f7;white-space:pre-wrap}.error{background:#fef3f2;color:#b42318}.ok{background:#ecfdf3;color:#067647}@media(max-width:600px){body{padding:14px}.row{grid-template-columns:1fr}}
+@media(prefers-color-scheme:dark){body{background:#101828;color:#f2f4f7}.card{border-color:#344054}.status{background:#1d2939}.error{background:#4e1d1d;color:#fda29b}.ok{background:#053321;color:#6ce9a6}p,.muted{color:#98a2b3}}
+</style>
+</head>
+<body>
+<main>
+<h1>Dot 账号设置</h1>
+<p>选择 CPA 中已有的 Codex/ChatGPT 认证文件。Dot 只使用当前选中的一个文件，不会轮换或刷新账号。</p>
+<div class="card">
+<label for="key">管理密钥</label>
+<input id="key" type="password" autocomplete="off" placeholder="用于读取账号和保存设置">
+<div class="muted">密钥只保存在当前页面内，关闭或刷新页面后需要重新输入。</div>
+<button id="load" type="button">读取账号</button>
+<button id="clear" class="secondary" type="button">清除密钥</button>
+</div>
+<div class="card">
+<label for="account">Codex/ChatGPT 认证账号</label>
+<select id="account" disabled><option value="">请先读取账号</option></select>
+<div id="accountHint" class="muted"></div>
+<div class="row">
+<div><label for="worker">Worker 路径</label><input id="worker" type="text" autocomplete="off"></div>
+<div><label for="node">Node 路径</label><input id="node" type="text" autocomplete="off" value="node"></div>
+</div>
+<label for="timeout">请求超时（秒）</label>
+<input id="timeout" type="number" min="1" max="86400" step="1" value="300">
+<button id="save" type="button" disabled>校验并保存</button>
+<button id="reload" class="secondary" type="button" disabled>重新读取</button>
+<div id="status" class="status" role="status">尚未读取。</div>
+</div>
+</main>
+<script>
+(() => {
+  'use strict';
+  const key = document.querySelector('#key');
+  const load = document.querySelector('#load');
+  const clear = document.querySelector('#clear');
+  const account = document.querySelector('#account');
+  const accountHint = document.querySelector('#accountHint');
+  const worker = document.querySelector('#worker');
+  const node = document.querySelector('#node');
+  const timeout = document.querySelector('#timeout');
+  const save = document.querySelector('#save');
+  const reload = document.querySelector('#reload');
+  const status = document.querySelector('#status');
+  let accounts = [];
+  let current = null;
+
+  function setStatus(text, kind) {
+    status.textContent = text;
+    status.className = `status${kind ? ` ${kind}` : ''}`;
+  }
+  function authHeaders(jsonBody) {
+    const value = key.value.trim();
+    const headers = {Authorization: `Bearer ${value}`};
+    if (jsonBody) headers['Content-Type'] = 'application/json';
+    return headers;
+  }
+  async function api(path, options = {}) {
+    const response = await fetch(path, {...options, headers: {...authHeaders(Boolean(options.body)), ...(options.headers || {})}});
+    const text = await response.text();
+    let data;
+    try { data = text ? JSON.parse(text) : {}; } catch { data = {error: text || `HTTP ${response.status}`}; }
+    if (!response.ok) throw new Error(data.message || data.error || `HTTP ${response.status}`);
+    return data;
+  }
+  function accountLabel(item) {
+    return item.label || item.email || item.name || item.path || '未命名账号';
+  }
+  function renderAccounts() {
+    account.replaceChildren();
+    const available = accounts.filter(item => item.selectable);
+    account.add(new Option(available.length ? '请选择账号' : '没有可选择的 Codex 文件', ''));
+    for (const item of accounts) {
+      const description = [accountLabel(item), item.name, item.status, item.unavailable ? '暂时不可用' : '', !item.selectable ? '不可选择' : ''].filter(Boolean).join(' · ');
+      const option = new Option(description, item.path);
+      option.disabled = !item.selectable;
+      account.add(option);
+    }
+    account.disabled = available.length === 0;
+    const selected = available.find(item => item.path === current?.auth_path);
+    account.value = selected ? selected.path : '';
+    accountHint.textContent = current?.auth_path ? `当前配置：${current.auth_path}` : available.length ? '当前尚未选择账号。' : 'CPA 当前没有返回可用的文件型 Codex 账号。';
+  }
+  async function readAll() {
+    if (!key.value.trim()) { setStatus('请输入管理密钥。', 'error'); return; }
+    load.disabled = true; reload.disabled = true;
+    try {
+      const [list, runtime] = await Promise.all([api('/v0/management/plugins/dot/accounts'), api('/v0/management/plugins/dot/runtime')]);
+      accounts = Array.isArray(list.accounts) ? list.accounts : [];
+      current = runtime;
+      worker.value = runtime.worker_path || '';
+      node.value = runtime.node_path || 'node';
+      timeout.value = String(runtime.request_timeout_secs || 300);
+      renderAccounts();
+      save.disabled = false; reload.disabled = false;
+      setStatus(`已读取 ${accounts.length} 个 Codex 账号。保存后 CPA 会异步重载 Dot 配置。`, 'ok');
+    } catch (error) {
+      accounts = []; current = null; account.disabled = true; save.disabled = true;
+      setStatus(`读取失败：${error.message}`, 'error');
+    } finally { load.disabled = false; reload.disabled = false; }
+  }
+  async function saveConfig() {
+    const authPath = account.value;
+    const timeoutValue = Number(timeout.value);
+    if (!accounts.some(item => item.selectable && item.path === authPath) || !Number.isInteger(timeoutValue) || timeoutValue < 1 || timeoutValue > 86400) {
+      setStatus('请选择账号，并填写 1 到 86400 秒的整数超时。', 'error'); return;
+    }
+    save.disabled = true;
+    try {
+      const settings = {worker_path: worker.value.trim(), node_path: node.value.trim() || 'node', auth_path: authPath, request_timeout_secs: timeoutValue};
+      await api('/v0/management/plugins/dot/validate', {method:'POST', body: JSON.stringify(settings)});
+      await api('/v0/management/plugins/dot/config', {method:'PATCH', body: JSON.stringify({...settings, auth_paths: null, auth_index: null})});
+      accountHint.textContent = `已保存：${authPath}`;
+      setStatus('配置已写入 CPA，正在等待后台重载。');
+      let applied = false;
+      const alreadyActive = current?.accepting && Object.entries(settings).every(([field, value]) => current[field] === value);
+      for (let attempt = 0; attempt < 20; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        try {
+          const state = await api('/v0/management/plugins/dot/runtime');
+          if (state.accepting && Object.entries(settings).every(([field, value]) => state[field] === value)) {
+            current = state; applied = true; break;
+          }
+        } catch { /* CPA may temporarily remove the route during reconfiguration. */ }
+      }
+      setStatus(applied ? (alreadyActive ? '配置已保存，运行状态与所选配置一致；本次重载结果尚未单独确认。请另行发送请求验证账号和上游。' : '配置已保存并加载。切换账号会清除 Worker 中的会话状态；请另行发送请求验证账号和上游。') : '配置已保存，但尚未确认加载；请重新读取运行状态并检查 CPA 日志。', applied ? 'ok' : 'error');
+    } catch (error) {
+      setStatus(`保存失败：${error.message}`, 'error');
+    } finally { save.disabled = false; }
+  }
+  account.addEventListener('change', () => { accountHint.textContent = account.value ? `将使用：${account.value}` : '当前尚未选择账号。'; });
+  load.addEventListener('click', readAll); reload.addEventListener('click', readAll); save.addEventListener('click', saveConfig);
+  clear.addEventListener('click', () => { key.value = ''; setStatus('已清除密钥。', 'ok'); });
+})();
+</script>
+</body>
+</html>
